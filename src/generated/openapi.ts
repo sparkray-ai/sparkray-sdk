@@ -4,6 +4,102 @@
  */
 
 export interface paths {
+    "/v1/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List tasks created by this API key
+         * @description Newest first. Needs `read_tasks`. Each item is a full task record. Keep every filter unchanged
+         *     while paginating with `next_cursor`; `next_cursor` is `""` on the last page.
+         *
+         *     An invalid filter or cursor answers HTTP 400. Note: this particular 400 is produced by the shared
+         *     filter parser and uses the `/api/v1` envelope (`code: 400`, `data.reason: INVALID_FILTER`), not the
+         *     `/v1` error object.
+         */
+        get: operations["listUnifiedTasks"];
+        put?: never;
+        /**
+         * Create an asynchronous generation task
+         * @description Needs `run_models`. Validates the input, reserves the estimated amount and creates the task.
+         *     HTTP 202 means the task was accepted, not that generation finished; poll
+         *     `GET /v1/tasks/{taskId}` or use a webhook.
+         *
+         *     `taskId` is top-level. `estimatedCost` is the amount reserved (held), not the final charge.
+         *     When `expectedCost` is sent and the amount the server would reserve is higher (or `expectedCost`
+         *     cannot be parsed), the request is rejected with 409 and nothing is created.
+         *
+         *     The same `Idempotency-Key` with the same request returns the original task (no second reservation);
+         *     with a different request it answers 409.
+         *
+         *     A submission whose acceptance could not be confirmed is still answered 202 with state `queued`;
+         *     the task record then shows `errorCode: review_pending`. Keep the ID and keep polling; never resubmit.
+         *
+         *     Errors after authentication use `type: api_error`, `code: task_creation_failed` with the real HTTP
+         *     status (400, 402, 403, 409, 429, 503 …). Only `message` distinguishes the cause; stable messages:
+         *     `insufficient balance` (402), `… spend cap exceeded` (402), `model not allowed for this API key`
+         *     (403), `review the updated price` (409), `use a new idempotency key for a different request` (409),
+         *     `too many active tasks, wait for a running task to finish` (429),
+         *     `pricing is temporarily unavailable; please retry shortly` (503),
+         *     `this model is temporarily unavailable; please retry shortly` (503),
+         *     `choose a public HTTPS URL for the webhook` (400). A body without `model` answers 400
+         *     `invalid_request_error` / `invalid_request`.
+         */
+        post: operations["createUnifiedTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/tasks/{taskId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a task created by this API key
+         * @description Needs `read_tasks`. Unknown tasks and tasks of another key answer 404 `not_found`.
+         */
+        get: operations["getUnifiedTask"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/tasks/{taskId}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Permanently remove a finished task's inputs and outputs
+         * @description Needs `purge_tasks`. Removes the stored input and the generated outputs permanently; billing
+         *     records stay (`billingRetained: true`). Idempotent: repeating it returns the same result with the
+         *     original `purgedAt`. This is not a cancel operation; there is no cancel endpoint.
+         *
+         *     Errors use `type: invalid_request_error`, `code: purge_failed`: 404 unknown task, 409 task not
+         *     settled, still queued or running, or being verified (`review_pending`), 503 temporarily unavailable.
+         */
+        delete: operations["purgeTaskContent"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/jobs/quote": {
         parameters: {
             query?: never;
@@ -14,15 +110,19 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Quote a task before reserving funds
-         * @description Validates the same model input and admission rules as task creation,
-         *     without creating a task, reserving funds or starting generation.
-         *     The signed quote is bound to this account, API key and request and is
-         *     valid for five minutes. Pass quoteId and expectedCost with the same
-         *     request to createTask or jobs/stream. New acceptance rejects an expired
-         *     or changed quote with business code 40901. A replay of an already
-         *     accepted Idempotency-Key still returns the original task.
-         *     A quote does not reserve capacity or guarantee future availability.
+         * Estimate the amount a task would reserve
+         * @description Needs `run_models` (the key spend-cap pre-check does not apply). Returns the amount that would be
+         *     reserved for this exact input. A quote is an estimate: it reserves nothing, creates nothing and
+         *     does not fix the price.
+         *
+         *     Treat a quote as usable only when `amountUsd` (fall back to `amount`) is present, parses as a
+         *     decimal and is greater than zero; otherwise do not create the task. The worst case is
+         *     `max(amountUsd, maxAmountUsd)` when `maxAmountUsd` is present. To guard a create, send `amountUsd`
+         *     unchanged as `expectedCost`.
+         *
+         *     Errors: 400 for problems with the caller's own parameters (`data.reason` `ASSET_UNAVAILABLE` when a
+         *     referenced upload or asset cannot be used); 403 model not allowed for this key; 503 pricing is
+         *     temporarily unavailable (retry later).
          */
         post: operations["quoteTask"];
         delete?: never;
@@ -41,19 +141,21 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Create an asynchronous generation task
-         * @description Validates the model input, reserves the estimated charge, chooses an
-         *     available deployment, and creates a task in `queued` state. HTTP 202
-         *     means the task was accepted; it does not mean generation has completed.
+         * Create an asynchronous generation task (job surface)
+         * @description Same request and rules as `POST /v1/tasks`, envelope dialect. Needs `run_models`.
          *
-         *     An `Idempotency-Key` is optional but strongly recommended. For the same
-         *     account **and the same API key**, repeating a key with the same normalized
-         *     model, input, and callback URL within 24 hours returns the
-         *     original task and does not reserve funds twice. A sibling API key cannot
-         *     replay the mapping: it receives `409 Conflict` without the original task
-         *     ID. Reusing the key with different request semantics also returns
-         *     `409 Conflict`. Callbacks are optional and are validated against
-         *     private/loopback destinations before acceptance.
+         *     - HTTP **200**, `msg: "success"`: `data: {taskId, state, estimatedCost}`.
+         *     - HTTP **202**, `msg: "accepted"`: `data: {taskId, state, estimatedCost, pendingVerification: true}`.
+         *       The task exists but its acceptance is still being verified (the record shows
+         *       `errorCode: review_pending`). Keep the ID, keep polling, never resubmit.
+         *
+         *     A same-key replay of the same request returns the original task the same way (200, or 202 while it
+         *     is still being verified). `estimatedCost` is the amount reserved, not the final charge.
+         *
+         *     Error codes: 400 bad request, 40004 unsupported parameter, 40201 insufficient balance,
+         *     40202 spend cap exceeded, 40301 model not allowed for this key, 40302 client IP not allowed,
+         *     409 idempotency key reused for a different request, 40901 price changed (the reservation would exceed
+         *     `expectedCost`), 42901 too many active tasks, 503 temporarily unavailable.
          */
         post: operations["createTask"];
         delete?: never;
@@ -69,10 +171,84 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get a task created by the authenticated API key */
+        /**
+         * Get a task created by this API key (job surface)
+         * @description Needs `read_tasks`. Same record as `GET /v1/tasks/{taskId}`, inside the envelope.
+         */
         get: operations["recordInfo"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List tasks created by this API key (job surface)
+         * @description Needs `read_tasks`. Same filters and records as `GET /v1/tasks`, newest first, inside the envelope:
+         *     `data: {items, hasMore, nextCursor}` (`nextCursor` is `""` on the last page). Default page size 20.
+         *     An invalid filter or cursor answers 400 with `data.reason` `INVALID_FILTER`.
+         */
+        get: operations["listTasks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Permanently remove a finished task's inputs and outputs (job surface)
+         * @description Needs `purge_tasks`. Same behavior and payload as `DELETE /v1/tasks/{taskId}/content`, inside the
+         *     envelope. Errors: 404 unknown task, 409 task not settled / still queued or running / being verified,
+         *     503 temporarily unavailable (the envelope `code` equals the HTTP status).
+         */
+        post: operations["purgeTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a new paid task from a retained request
+         * @description Needs `run_models`. Creates a NEW task (and a new reservation) from the stored request of a task
+         *     this key created; the source task is not modified. Current pricing and permissions apply.
+         *     `Idempotency-Key` is optional but strongly recommended (at most 200 characters here).
+         *     When `expectedCost` is sent it must be a positive decimal, otherwise 400 `QUOTE_REQUIRED`.
+         *
+         *     Errors: 404 unknown source task; 409 `RETRY_UNAVAILABLE` (source being verified, content removed or
+         *     expired, or never accepted); 409 `RETRY_IN_BATCH`; plus every create error of
+         *     `POST /api/v1/jobs/createTask`.
+         */
+        post: operations["retryTask"];
         delete?: never;
         options?: never;
         head?: never;
@@ -90,41 +266,14 @@ export interface paths {
         put?: never;
         /**
          * Run a text model and stream the answer
-         * @description Text models only. Applies the same validation, quota, pricing and hold as
-         *     `createTask`, then keeps the connection open and returns the model answer
-         *     as a Server-Sent Events stream. Each event is a `data:` line carrying one
-         *     JSON chunk; the stream ends with `data: [DONE]`.
+         * @description Needs `run_models`. Text models only. The response is `text/event-stream`: chat-completion chunks as
+         *     `data: {…}` lines, terminated by `data: [DONE]`. `X-SparkRay-Task-Id` names the task that holds the
+         *     charge.
          *
-         *     The hold is settled when the stream completes. If generation fails
-         *     within the first few seconds, before anything has been sent, the response
-         *     is a normal JSON error and the hold is released. While a long reasoning
-         *     model has not produced anything yet, and whenever the stream goes quiet,
-         *     the connection carries SSE comment lines (`: keep-alive`) so the network
-         *     edge does not close it as idle; clients must ignore them, as the SSE
-         *     format requires. A failure after that point, or mid-stream, ends the
-         *     stream with an `error` event and the hold is still released — a truncated
-         *     answer is never charged as a completed one. The reverse also holds: when
-         *     the model has already finished the answer (every choice has a
-         *     `finish_reason` and the final usage has arrived) and only then reports an
-         *     error or drops the connection, the answer is complete, the stream ends
-         *     with `[DONE]` as usual, and the delivered usage is charged.
-         *
-         *     Non-streaming calls to the compatible endpoints are kept open too. A
-         *     call that finishes within about 30 seconds is answered exactly as
-         *     before. A longer one commits a `200` response with
-         *     `Content-Type: application/json` and the `X-SparkRay-Keepalive: 1` header
-         *     after about 30 seconds, then sends a newline every 15 seconds until the
-         *     answer is ready; JSON allows leading whitespace, so standard parsers
-         *     read the body unchanged. Because the status is already sent, a failure
-         *     after that point arrives as the protocol's own error object in the body
-         *     of the `200` response, with the same code and message it would
-         *     otherwise have had, and the hold is still released. The whitespace is
-         *     not model output: disconnecting after it follows the usual disconnect
-         *     rules, and an answer that ends up empty or refused is still refunded.
-         *
-         *     Generation models (image, video, audio) are asynchronous and must use
-         *     `createTask` with `recordInfo` polling; calling this endpoint for them
-         *     returns `503`.
+         *     A failure before the stream starts is a normal JSON envelope error with the real HTTP status
+         *     (402, 403, 429, 502, 503 …). Clients must check the status and content type before parsing, raise a
+         *     stream error for an `error` object inside a `data:` line, and treat EOF without `[DONE]` as an
+         *     interrupted stream. Never retry a stream automatically: a retry is a second paid request.
          */
         post: operations["streamTask"];
         delete?: never;
@@ -133,67 +282,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/jobs/retry": {
+    "/api/v1/chat/credit": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Create a new task from a failed or expired task
-         * @description The source terminal task is never modified. Current model schema,
-         *     pricing, permissions, balance, and availability are evaluated again. An
-         *     optional Idempotency-Key is scoped to the source task and retry action.
-         *     The source task must have been created by the same API key; unknown,
-         *     cross-account, and same-account cross-key task IDs all return 404.
+         * Get the account balance in USD
+         * @description Needs `read_balance`. `balance` equals `available`; `held` is reserved for running tasks.
          */
-        post: operations["retryTask"];
+        get: operations["getCreditBalance"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/v1/jobs/purge": {
+    "/api/v1/usage": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Destroy the stored content of a finished task
-         * @description Removes the task's generated media objects, its result payload, and the
-         *     stored request text including the prompt.
-         *
-         *     **Billing evidence is never touched.** The ledger, the charged amount,
-         *     the model identifier, the state, the timestamps and the request_id all
-         *     remain, so the task stays fully auditable in billing. What is destroyed
-         *     is the content, not the spend record; the response repeats this as
-         *     `billingRetained`.
-         *
-         *     Only a finished task can be destroyed; a task that is still queued or
-         *     running returns 400. Its outputs have not landed yet, and removing half
-         *     of them is worse than removing none. An accepted generation task cannot
-         *     be stopped, so the only thing to do is wait for it to reach a terminal
-         *     state and call this endpoint then.
-         *
-         *     The call is idempotent by `taskId`: destroying an already destroyed task
-         *     returns 200 with the original `purgedAt`, so a client may safely retry
-         *     after a timeout. This endpoint does not read an `Idempotency-Key` header;
-         *     the `taskId` itself is the idempotency key.
-         *
-         *     Media objects are removed by a background sweep within about a minute,
-         *     so `mediaDeletionPending` can be true while `contentState` is already
-         *     `purged`. Deleting them inline would let one undeletable object block the
-         *     whole request.
+         * Get usage of this API key
+         * @description Needs `read_usage`. Scope is the calling API key. `from` and `to` are UTC dates (`YYYY-MM-DD`), both
+         *     inclusive; the default period is the last 30 days ending today (UTC). Calls are attributed to task
+         *     creation time. `totalSpend` sums settled charges only; unsettled reservations appear as
+         *     `pendingCalls` / `heldUsd`. Invalid dates or filters answer 400.
          */
-        post: operations["purgeTask"];
+        get: operations["getUsage"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -208,10 +333,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List callable models and account-specific prices
-         * @description Returns all enabled models without pagination. The response is private
-         *     because prices include the authenticated account's group multiplier.
-         *     The server sends `Cache-Control: private, max-age=60`.
+         * List callable models with prices
+         * @description No capability needed. Catalog rows with pricing. Query parameters are passed to the catalog as given.
+         *     The response is private (`Cache-Control: private, max-age=60`).
          */
         get: operations["listModels"];
         put?: never;
@@ -230,10 +354,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get one model, including its input JSON Schema
-         * @description `model` is the exact value used by `createTask.model` and may contain
-         *     slashes. URL-encode embedded slashes when using clients that treat path
-         *     parameters as one segment (for example `family%2Fversion%2Ftask`).
+         * Get one model, including its input schema and pricing detail
+         * @description No capability needed. The model ID contains `/` and is sent as path segments
+         *     (for example `/api/v1/models/<publisher>/<model>/<task>`), not URL-encoded as one segment.
          */
         get: operations["getModel"];
         put?: never;
@@ -252,25 +375,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Anonymous evaluation catalogue (no API key)
-         * @description The one integration-relevant path that reads without credentials. It
-         *     exists so that "which models are there and what do they cost" can be
-         *     answered before signing up, which is the order integrations actually
-         *     evaluate in.
-         *
-         *     Use it while evaluating; use `GET /api/v1/models` once you hold a key.
-         *     The authenticated catalogue is still the only source for callable model
-         *     IDs at integration time: it is scoped to the key, carries the account's
-         *     group multiplier, the full input JSON Schema and validated examples,
-         *     and it is the surface `createTask.model` is contractually tied to.
-         *     This one is public, cached at the edge and priced at the standard rate.
-         *
-         *     Each item carries both `model` and `slug` with the same value, so
-         *     parsing code written here keeps working against `/api/v1/models`.
-         *
-         *     The complete item shape (marketing copy, assets, family routing) is
-         *     documented in `console-openapi.yaml`; the fields below are the ones an
-         *     integration cares about, and the object carries more.
+         * Public model catalog (no API key)
+         * @description Anonymous, envelope dialect. For evaluation before holding a key; use `GET /api/v1/models` once you have one.
          */
         get: operations["listPublicCatalog"];
         put?: never;
@@ -281,7 +387,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/jobs": {
+    "/console/v1/catalog/models/{slug}": {
         parameters: {
             query?: never;
             header?: never;
@@ -289,70 +395,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List task history for the authenticated API key
-         * @description Returns only visible tasks created by this API key, newest first by
-         *     createdAt and taskId. Scope is this API key: tasks created by other keys on the same account, and generations started directly in the web console (which use no API key), are not included. For an account-wide view, use the console's usage page. The list contains metadata only;
-         *     use recordInfo for a selected task's result. No input, output, signed
-         *     media URL, or internal processing detail is included.
-         *     Dates form a UTC half-open interval [from,to), up to 92 days.
-         *     Default to is tomorrow in UTC; omitted from is seven days before to.
-         *     Keep all filters, including explicit from/to dates, unchanged while
-         *     paginating with nextCursor. Pages read live state, not a frozen snapshot.
-         *     Unknown, duplicate, or empty query parameters are rejected. Queries
-         *     have a five-second server budget and return 503 on timeout.
+         * Public detail of one model (no API key)
+         * @description Anonymous, envelope dialect. `slug` is the model ID and may contain `/`, sent as path segments.
          */
-        get: operations["listTasks"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/usage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get usage for the authenticated API key
-         * @description Scope is this API key: tasks created by other keys on the same account, and generations started directly in the web console (which use no API key), are not included. For an account-wide view, use the console's usage page.
-         *     Hidden historical tasks of this key are included. Other keys and
-         *     workspaces cannot be selected. Unknown or repeated query parameters
-         *     are rejected.
-         *     Dates form a UTC half-open interval [from,to), up to 92 days.
-         *     The default to is tomorrow in UTC; omitted from is seven days before to.
-         *     Calls are attributed to task creation time. Spend sums only settled
-         *     actual charges for those tasks, never pending holds. Late settlement
-         *     can change a previous day's spend. These are task usage totals, not
-         *     a statement of cash movements or remaining API-key budget.
-         *     An additional account-wide token bucket allows a burst of 30 requests
-         *     and replenishes 30 tokens per minute, shared by all keys on the account.
-         *     Observe Retry-After on 429. This reporting limit fails closed when its
-         *     limiter is unavailable. Queries have a five-second server budget;
-         *     a timeout returns 503 and suggests retrying a shorter date range.
-         */
-        get: operations["getUsage"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/chat/credit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get net balance, promotional grants, and approved credit */
-        get: operations["getCreditBalance"];
+        get: operations["getPublicCatalogModel"];
         put?: never;
         post?: never;
         delete?: never;
@@ -371,16 +417,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Create a presigned image upload ticket
-         * @description The server generates the object key. Upload the exact declared number of
-         *     bytes with PUT and copy every returned header. Supported media types are
-         *     JPEG, PNG, WebP and GIF images (10 MiB), or MP4/WebM video and
-         *     MP3/WAV audio (90 MiB, at most 600 seconds). Audio/video commit verifies
-         *     format and measurable duration; it does not apply a platform content filter.
-         *     LoRA weights are uploaded as `application/octet-stream` (a `.safetensors`
-         *     file, up to 2 GiB; the ticket stays valid for 2 hours); commit checks that it
-         *     is a complete safetensors file, and the returned URI goes in `loras[].path`.
-         *     After PUT, call the file commit endpoint and use its sparkray:// URI in task input.
+         * Create a presigned upload ticket
+         * @description Needs `run_models`. Then `PUT` the bytes to `uploadUrl` with exactly the returned `headers`, and call
+         *     `POST /api/v1/files/{fileId}/commit`. Use the committed `uri` (`sparkray://f/…`) inside task input.
+         *     Uploads are temporary (at most 24 hours). A declared size above the limit answers 413.
          */
         post: operations["createUploadUrl"];
         delete?: never;
@@ -399,13 +439,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Commit a completed direct upload
-         * @description Compares the stored byte count and media type with the ticket, checks
-         *     the image signature, computes SHA-256, and copies the temporary object
-         *     to an immutable private key. Reference this uploaded file with the returned
-         *     sparkray:// URI. Publicly accessible HTTPS media URLs can instead be passed
-         *     directly in supported model input fields, without uploading. Repeating
-         *     a successful commit is idempotent.
+         * Confirm a completed upload
+         * @description Needs `run_models`. Verifies the stored object against the ticket. 404 when the file is unknown or
+         *     expired; 409 when the uploaded bytes do not match the ticket (size or content type).
          */
         post: operations["commitUploadedFile"];
         delete?: never;
@@ -424,16 +460,13 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Import a LoRA weights file from a link
-         * @description Downloads a `.safetensors` LoRA file once and stores it as your upload, so a
-         *     file that needs a sign-in can still be used without making it public. `url`
-         *     accepts a Hugging Face repo id (`owner/repo`, when the repo has exactly one
-         *     `.safetensors` file), a Hugging Face repo or file page, or any direct https
-         *     link. `token` is optional: a Hugging Face access token, or a Civitai API key,
-         *     used only for this download and never stored. The response matches the
-         *     commit endpoint; put its sparkray:// URI in `loras[].path`. Imported files are
-         *     kept for the same time as other uploads. Public links can also be passed to
-         *     `loras[].path` directly, without importing.
+         * Import a remote weights file
+         * @description Needs `run_models`. `url` is a direct HTTPS URL to a `.safetensors` file (public host, port 443, no
+         *     credentials or fragment); repository IDs are not accepted. The file is downloaded once and stored as an
+         *     upload of this account; the response has the same shape as a commit. `token` is an optional access
+         *     token sent only for this download, and only to the one repository host that supports it. Imports have
+         *     their own per-account rate limit (429). 400 for an unsupported or private URL, a token for an
+         *     unsupported host, or an incomplete file; 502 when the remote download fails.
          */
         post: operations["importLoraFile"];
         delete?: never;
@@ -452,9 +485,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Create a short-lived task output download URL
-         * @description The server verifies both task ownership and that the requested key is an
-         *     output of that task. Leave `key` empty to select the first output.
+         * Create a short-lived download URL for a task output
+         * @description Needs `read_tasks`. Leave `key` empty to select the first output. The returned URL is short-lived:
+         *     never persist it, never write it to logs or saved workflows. 404 when the task or output key is not
+         *     found; 410 (`data.reason` `ASSET_UNAVAILABLE`) when the output is no longer available.
          */
         post: operations["createDownloadUrl"];
         delete?: never;
@@ -471,108 +505,26 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List your saved assets
-         * @description Returns the ready assets of the key's library, one page at a time. Pass
-         *     the previous page's `nextCursor` as `cursor` to continue; it is absent on
-         *     the last page, and a cursor only works with the `sort` it came from.
-         *     Filter with `kind`, `source` (comma-separated), `favorite`, `collectionId`
-         *     (one collection of the key's library; collections are created and edited in
-         *     the console, and an id outside this library returns 404), `entityId` (the
-         *     images of one character) and a case-insensitive name search in `q`.
-         *     Order with `sort`: `recent` (default, newest first), `oldest`, `name`
-         *     (case-insensitive A to Z) or `size` (largest first).
-         *
-         *     Every item carries a stable `uri` (`sparkray://a/<id>`) and a private
-         *     `previewUrl` signed for at most 20 minutes. The `uri` works only in
-         *     generation requests made with keys of the same workspace (any media field
-         *     of a model input); nothing in this API returns a permanent or publicly
-         *     reachable link, so the asset library cannot be used as file hosting.
-         *     Responses are `private, no-store`. Listing and reading assets is limited
-         *     to 60 requests per minute per account.
-         *
-         *     The key decides the library: a key created in your personal workspace
-         *     reaches your personal library, and a key created in a team workspace
-         *     (by any member) reaches that team's shared library. A team key never
-         *     reaches anyone's personal library. What a team key may change follows
-         *     the current role of the member who created it: owner and admin can save,
-         *     rename and delete anything; developer can save and rename or delete only
-         *     what they saved; billing and readonly can only read and use assets. If
-         *     that member has left the team the key gets 403 with `data.reason`
-         *     `asset_workspace_forbidden`.
+         * List saved assets
+         * @description Needs `read_assets`. Returns every matching asset of the key's workspace library in one response
+         *     (`nextCursor` is always null). Filters: `kind`, `source`, `favorite`, `model` (repeatable),
+         *     `tag` (repeatable, all must match) and a case-insensitive substring search `q` over name, model and
+         *     tags. Each item carries a stable `uri` and a short-lived signed `url`; persist the `uri`.
          */
         get: operations["listAssets"];
         put?: never;
         /**
-         * Save a file to your asset library
-         * @description Copies a file into the key's library (your personal library, or the
-         *     team's shared library for a team key), where it is kept until it is
-         *     deleted, the owner closes the account or the team is deleted. Choose one
-         *     source:
+         * Save a task output or an upload to the asset library
+         * @description Needs `manage_assets`. Copies the file into the key's workspace library. Choose one source:
+         *     `{source: task_output, taskId, key?}` (a `key` is required when the task has more than one output) or
+         *     `{source: upload, fileId}`. Saving the same source again returns the existing asset with
+         *     `existing: true`. Unknown body fields answer 400.
          *
-         *     - `source: task_output` with `taskId` and either the output `key` or its
-         *       zero-based `index` (the order of `output.assets` in `recordInfo`). The
-         *       task must be one of your own successful tasks; with a team key, a task
-         *       of that team.
-         *     - `source: upload` with the `fileId` of a committed upload.
-         *     - `source: url` with a public `http` or `https` address on port 80 or 443,
-         *       without a username or password. The whole file is downloaded once
-         *       through a fetcher that refuses private and internal addresses, and its
-         *       type is read from the file itself: only JPEG, PNG, WebP and GIF images,
-         *       MP4 and WebM video, and MP3, WAV, FLAC and Ogg audio are accepted.
-         *       Links to SparkRay storage are refused; save those with `task_output` or
-         *       `upload` instead.
-         *
-         *     `Idempotency-Key` is required and bound to the request for 24 hours.
-         *     Saving the same source again returns the existing asset without using
-         *     more space. Dimensions and durations are measured by the server.
-         *
-         *     Storage unlocks with the owner's lifetime top-ups (see
-         *     `GET /api/v1/assets/usage`); the owner's personal library and all of
-         *     their team libraries share one allowance. Without any top-up, saving
-         *     returns 400 (`data.reason` `asset_library_locked`) explaining how much to
-         *     top up. A full allowance (`asset_library_full`) or a file above the
-         *     plan's per-file limit (`asset_file_too_large`) also returns 400 naming the
-         *     plan and what the next plan unlocks; for team members who cannot top up,
-         *     the message asks the team owner to upgrade instead of naming an amount.
-         *     Lowering a plan never deletes saved assets. Saving is limited to 30
-         *     requests per minute and a daily number of new assets per allowance (429
-         *     with `Retry-After` until 00:00 UTC, `asset_daily_limit`). If storage is
-         *     full across the platform the request returns 503 (`asset_storage_full`).
-         *     A team role that cannot save gets 403 (`asset_permission_denied`).
+         *     Errors: 400 invalid request or unsupported media type; 404 unknown task or upload;
+         *     409 `LIBRARY_FULL`; 410 `ASSET_UNAVAILABLE` (the source is no longer available);
+         *     413 file above the size limit.
          */
         post: operations["createAsset"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/assets/usage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get your asset library plan, usage and limits
-         * @description Plans unlock automatically with the owner's lifetime top-ups and never
-         *     go down. Returns the current plan, how much is stored, its limits, the
-         *     next plan and how much more to top up to reach it, the full plan table,
-         *     and how many assets were created today against the daily limit. Usage
-         *     and limits cover the owner's whole allowance: the personal library plus
-         *     every team library they own. A plan with all limits at 0 cannot save new
-         *     assets; assets already saved stay usable. Byte values use binary units
-         *     (500 MB = 524288000 bytes).
-         *
-         *     `scope` tells which library the key reaches and what it may do there.
-         *     When `scope.canTopUp` is false (a team key whose creator is not the
-         *     team owner, billing members included), `lifetimeTopupUsd` and
-         *     `topupToNextTierUsd` are omitted.
-         */
-        get: operations["getAssetUsage"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -589,89 +541,24 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get one asset with a fresh private preview
-         * @description The `previewUrl` is signed for at most 20 minutes; persist `uri`, not the preview. An unknown asset, another account's asset and an asset in a library this key does not reach return the same 404.
+         * Get one asset with a fresh signed URL
+         * @description Needs `read_assets`. 404 when the asset is not in the key's library; 410 `ASSET_UNAVAILABLE` when its file is gone.
          */
         get: operations["getAsset"];
         put?: never;
         post?: never;
         /**
          * Delete an asset
-         * @description The asset disappears immediately (it is also removed from every
-         *     collection) and its `uri` stops working in new requests; the stored file
-         *     is then deleted. Deleting an unknown or
-         *     already deleted asset, or one in a library this key does not reach,
-         *     returns the same result, so retries are safe and no Idempotency-Key is
-         *     needed. Deleting does not reset the daily limit on new assets. In a team
-         *     library, billing and readonly members cannot delete, and developers can
-         *     delete only assets they saved (403, `data.reason`
-         *     `asset_permission_denied`).
+         * @description Needs `manage_assets`. The `uri` stops working in new requests. An unknown or already deleted asset answers 404.
          */
         delete: operations["deleteAsset"];
         options?: never;
         head?: never;
         /**
-         * Rename an asset or mark it as a favorite
-         * @description Send `name`, `favorite` or both; only what you send changes, and a body with neither is rejected as an invalid name. The `uri` stays the same and nothing is copied. Favorites belong to the library, so everyone in a team sees the same ones. Repeating the same request is safe, so no Idempotency-Key is needed. In a team library, billing and readonly members cannot rename or change favorites, and developers can do so only for assets they saved (403, `data.reason` `asset_permission_denied`).
+         * Rename an asset, mark it as a favorite, or replace its tags
+         * @description Needs `manage_assets`. Only the fields you send change. Unknown body fields answer 400.
          */
         patch: operations["renameAsset"];
-        trace?: never;
-    };
-    "/api/v1/assets/entities": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List the characters in your asset library
-         * @description A character is a named set of images saved in the same library, kept in
-         *     the order arranged in the console. It references those assets instead of
-         *     copying them: deleting a character never deletes its images, and deleting
-         *     an image removes it from every character. Characters are created and
-         *     edited in the console; this API only reads them.
-         *
-         *     The key decides the library exactly as for `GET /api/v1/assets`. Each
-         *     image is an asset with its stable `uri` (`sparkray://a/<id>`), usable in
-         *     generation requests made with keys of the same workspace, and a private
-         *     `previewUrl` signed for at most 20 minutes. `cover` is the cover image
-         *     (null while the character has no images).
-         *
-         *     Newest first, one page at a time: pass the previous page's `nextCursor`
-         *     as `cursor`. Pass `assetId` to list only the characters that contain that
-         *     asset. Responses are `private, no-store`; reading characters shares the
-         *     limit of 60 requests per minute per account with reading assets.
-         */
-        get: operations["listAssetCharacters"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/assets/entities/{entityId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                entityId: string;
-            };
-            cookie?: never;
-        };
-        /**
-         * Get one character with its images in order
-         * @description An unknown character, another account's character and one in a library this key does not reach return the same 404. Each image carries a fresh private `previewUrl`; persist the `uri` values, not the previews.
-         */
-        get: operations["getAssetCharacter"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/v1/models": {
@@ -682,19 +569,32 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List callable models in the OpenAI `model` list shape
-         * @description Returns every model that can be called right now. `id` is the SparkRay
-         *     model identifier accepted by every `/v1` and `/api/v1` operation;
-         *     `owned_by` is the model publisher (for example a research lab).
-         *     Pricing is not included; use `/api/v1/models`.
-         *
-         *     Besides the four OpenAI fields, every item carries `modality` and `task`;
-         *     chat models (`task: chat`, the only ones the chat, Responses, Messages and
-         *     Gemini operations accept) also carry `context_length`, `max_output_tokens`
-         *     and `supported_parameters`. OpenAI SDKs ignore the extra fields. Pass
-         *     `modality=text` to list only text models.
+         * List callable model IDs
+         * @description No capability needed. Model IDs only, no prices and no schemas. Read `.data` (an array), never
+         *     `.data.items`. `created` is the response time, not a release date.
          */
         get: operations["listOpenAIModels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get one model's detail as a bare object
+         * @description No capability needed. Same detail as `GET /api/v1/models/{model}`, without the envelope. The model ID
+         *     contains `/` and is sent as path segments. Unknown models answer 404 `model_not_found`.
+         */
+        get: operations["getOpenAIModel"];
         put?: never;
         post?: never;
         delete?: never;
@@ -713,60 +613,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * OpenAI Chat Completions on a SparkRay text model
-         * @description Accepts an OpenAI Chat Completions request. `messages`, `tools`,
-         *     `tool_choice`, `parallel_tool_calls`, `response_format`, `max_tokens`
-         *     (or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `seed`
-         *     and `stop` map onto the model's public input fields of the same name
-         *     when the model declares them (each model page lists its own set);
-         *     `stream`,
-         *     `stream_options`, `user`, `metadata` and `store` are handled by this
-         *     layer. Pure sampling parameters the model does not declare
-         *     (`temperature`, `top_p`, `top_k`, `min_p`, `top_a`,
-         *     `frequency_penalty`, `presence_penalty`, `repetition_penalty`), `n: 1`,
-         *     an empty `stop`, `stop` on a model without stop sequences,
-         *     `reasoning_effort` on a model without reasoning levels, and an
-         *     OpenRouter-style `reasoning` object that cannot be translated are
-         *     ignored, and the response lists them in the `X-SparkRay-Ignored-Params`
-         *     header. Values the model declares but cannot take as sent are changed
-         *     to the nearest accepted value and listed as `name=value` in the
-         *     `X-SparkRay-Adjusted-Params` header: a sampling value outside the model's
-         *     range is clamped to the bound, a `stop` list longer than the model
-         *     allows keeps its first entries, a `reasoning_effort` level the model
-         *     does not offer becomes the nearest level it does (the lower one on a
-         *     tie), and `reasoning.effort` (or `reasoning.enabled: false`, as
-         *     `none`) becomes `reasoning_effort`. Any other parameter is forwarded to
-         *     the model's input schema and rejected with `400` when the model does
-         *     not declare it.
-         *
-         *     `stream: true` returns a Server-Sent Events stream of
-         *     `chat.completion.chunk` objects terminated by `data: [DONE]`. Every
-         *     chunk has a non-empty `choices` array and each choice ends with exactly
-         *     one chunk carrying `finish_reason`. Usage follows OpenAI: a stream
-         *     carries no `usage` unless `stream_options.include_usage` is `true`, in
-         *     which case one extra chunk with `choices: []` and the final `usage`
-         *     comes right before `[DONE]` and every other chunk has `usage: null`.
-         *     `stream: false` returns one `chat.completion` object that always has
-         *     `usage`. The same hold, settlement and refund rules as
-         *     `/api/v1/jobs/stream` apply; the `X-SparkRay-Task-Id` response header names
-         *     the task that holds the charge.
-         *
-         *     A non-streaming call that is still running after about 30 seconds is
-         *     kept open: the `200` status and the `X-SparkRay-Keepalive: 1` header go out
-         *     first, followed by a newline every 15 seconds and then the JSON body.
-         *     A failure after that point is the usual `{"error": {...}}` object in the
-         *     body of that `200` response, so check for an `error` key when the
-         *     header is present. The same applies to `/v1/responses`, `/v1/messages`
-         *     (Anthropic error object) and `:generateContent` (Gemini error object,
-         *     whose `error.code` keeps the HTTP status the error would have had).
-         *
-         *     Errors a client can act on: an unknown `model` returns `404` with
-         *     `code: model_not_found`, the ID shape (`publisher/model/chat`) and the
-         *     closest callable chat model; a model that is not a chat model returns
-         *     `400` with `param: model`; a field or message part the model does not
-         *     accept (for example an `image_url` part on a text-only model) returns
-         *     `400` with `code: unsupported_parameter` and `param` pointing at it; a
-         *     content-policy refusal returns `400` with `code: content_rejected`.
+         * Chat Completions on a SparkRay text model
+         * @description Needs `run_models`. OpenAI Chat Completions request and response format. With `stream: true` the
+         *     response is an SSE stream terminated by `data: [DONE]`. `X-SparkRay-Task-Id` names the task that holds
+         *     the charge.
          */
         post: operations["createChatCompletion"];
         delete?: never;
@@ -785,24 +635,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * OpenAI Responses API subset on a SparkRay text model
-         * @description Accepts the stateless subset of the OpenAI Responses API: `model`,
-         *     `input` (string or item array with `message`, `function_call` and
-         *     `function_call_output` items), `instructions`, `max_output_tokens`,
-         *     `temperature`, `top_p`, `tools` (function tools), `tool_choice`,
-         *     `text.format`, `reasoning.effort` and `stream`. The request is
-         *     translated to a chat completion internally. `previous_response_id`
-         *     is rejected with `400`; send the full history in `input` instead.
-         *     As on Chat Completions, sampling parameters the model does not
-         *     declare are ignored and listed in the `X-SparkRay-Ignored-Params`
-         *     response header, and values outside the model's range or levels are
-         *     changed to the nearest accepted value and listed in
-         *     `X-SparkRay-Adjusted-Params`.
-         *
-         *     Non-streaming calls return a `response` object with `output[]`
-         *     (`message` and `function_call` items) and `usage`. Streaming calls
-         *     emit `response.created`, `response.output_text.delta` and
-         *     `response.completed` events.
+         * Responses API on a SparkRay text model
+         * @description Needs `run_models`. OpenAI Responses request and response format; `stream: true` returns an SSE stream.
          */
         post: operations["createResponse"];
         delete?: never;
@@ -822,19 +656,10 @@ export interface paths {
         put?: never;
         /**
          * Anthropic Messages API on a SparkRay text model
-         * @description Accepts an Anthropic Messages request (`model`, `system`, `messages`
-         *     with text / image / tool_use / tool_result blocks, `max_tokens`,
-         *     `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools`,
-         *     `tool_choice`, `stream`) and translates it to a chat completion
-         *     internally. `stop_sequences` becomes the model's `stop` field, and
-         *     `tool_choice.disable_parallel_tool_use: true` becomes
-         *     `parallel_tool_calls: false`; a model that does not declare the
-         *     target field rejects the request with `400` instead of ignoring it.
-         *     Non-streaming calls return an Anthropic `message` object. Streaming
-         *     calls emit `message_start`, `content_block_start`,
-         *     `content_block_delta`, `content_block_stop`, `message_delta` and
-         *     `message_stop` events. Errors use the Anthropic
-         *     `{type:"error",error:{type,message}}` shape.
+         * @description Needs `run_models`. Anthropic Messages request and response format; `stream: true` returns an SSE
+         *     stream. Authentication uses `Authorization: Bearer` like every other operation. Errors produced by
+         *     SparkRay (authentication, permissions, balance, rate limit) use the `/v1` error object; errors from
+         *     the model service are relayed in the shape they arrive in.
          */
         post: operations["createMessage"];
         delete?: never;
@@ -843,7 +668,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1beta/models/{model}:generateContent": {
+    "/v1/embeddings": {
         parameters: {
             query?: never;
             header?: never;
@@ -853,31 +678,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Google Gemini generateContent on a SparkRay text model
-         * @description Accepts a Google Gemini `generateContent` request (`contents` with
-         *     text / inlineData / functionCall / functionResponse parts,
-         *     `systemInstruction`, `tools.functionDeclarations`, `toolConfig`,
-         *     `generationConfig` such as `temperature`, `topP`, `maxOutputTokens`,
-         *     `stopSequences`, `responseMimeType`, `responseSchema`,
-         *     `thinkingConfig`). `{model}` is a SparkRay text model identifier from
-         *     `/v1/models` and may contain a slash (for example
-         *     `google/gemini-3-flash-preview`). Validation, pricing and availability are
-         *     identical to `/v1/chat/completions`. The response is one
-         *     `GenerateContentResponse`. Errors use the Google
-         *     `{error:{code,message,status}}` shape. A call still running after about
-         *     30 seconds is kept open with leading whitespace and the
-         *     `X-SparkRay-Keepalive: 1` header, as described on
-         *     `/v1/chat/completions`; a failure after that point is the same error
-         *     object inside a `200` response.
+         * Embeddings on a SparkRay model
+         * @description Needs `run_models`. OpenAI Embeddings request and response format.
          */
-        post: operations["geminiGenerateContent"];
+        post: operations["createEmbedding"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1beta/models/{model}:streamGenerateContent": {
+    "/v1/audio/speech": {
         parameters: {
             query?: never;
             header?: never;
@@ -887,15 +698,51 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Google Gemini streamGenerateContent on a SparkRay text model
-         * @description Same request as `generateContent`. With `?alt=sse` (what the Google
-         *     GenAI SDKs send) the response is a server-sent event stream where each
-         *     `data:` line is one `GenerateContentResponse`; the final one carries
-         *     `finishReason` and `usageMetadata`. There is no `[DONE]` sentinel.
-         *     Without `alt=sse` the response is a JSON array of
-         *     `GenerateContentResponse` objects written progressively.
+         * Text to speech on a SparkRay audio model
+         * @description Needs `run_models`. OpenAI Speech request format; the success body is the binary audio.
          */
-        post: operations["geminiStreamGenerateContent"];
+        post: operations["createSpeech"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/images/generations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Image generation on a SparkRay image model
+         * @description Needs `run_models`. OpenAI Images generation request and response format. Generated media URLs in the
+         *     response point to SparkRay storage and are short-lived.
+         */
+        post: operations["createImage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/images/edits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Image editing on a SparkRay image model
+         * @description Needs `run_models`. OpenAI Images edit request (JSON or `multipart/form-data`) and response format.
+         */
+        post: operations["createImageEdit"];
         delete?: never;
         options?: never;
         head?: never;
@@ -912,16 +759,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Create a video generation task in the OpenAI Videos shape
-         * @description Projection of `createTask` onto the OpenAI Videos API. `model` must be
-         *     a video endpoint identifier from `/v1/models`. `prompt` maps to the
-         *     model's `prompt`; `input_reference` (an HTTPS URL or a committed
-         *     `sparkray://` upload) maps to `image_url` / `image_urls`; `seconds` maps to
-         *     `duration_seconds`; `size` (`WIDTHxHEIGHT`) maps to `resolution` and/or
-         *     `aspect_ratio`, or to `width` / `height` when the model declares pixel
-         *     dimensions. A parameter the selected model does not declare is
-         *     rejected with `400`. The same hold and idempotency rules as
-         *     `createTask` apply; the returned object never contains prices.
+         * Create a video generation task in a video-object shape
+         * @description Needs `run_models`. Creates an ordinary task (same reservation and idempotency rules as
+         *     `POST /v1/tasks`). When the body has an `input` object it is the model input; otherwise the whole
+         *     body is used as the model input. Errors after authentication use `type: api_error`,
+         *     `code: video_create_failed` with the real HTTP status.
          */
         post: operations["createVideo"];
         delete?: never;
@@ -938,11 +780,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Retrieve a video task as an OpenAI `video` object
-         * @description Task states map to `queued` → `queued`, `running` → `in_progress`,
-         *     `succeeded` → `completed`, and `failed` / `canceled` / `expired` →
-         *     `failed` with an `error` object. Only the account and API key that
-         *     created the task can read it; other identifiers return `404`.
+         * Get a video task as a `video` object
+         * @description Needs `read_tasks`. `status` is the task state. Unknown IDs answer 404 `not_found`.
          */
         get: operations["retrieveVideo"];
         put?: never;
@@ -962,10 +801,8 @@ export interface paths {
         };
         /**
          * Redirect to the generated video file
-         * @description Responds `302 Found` with a short-lived signed download URL for the
-         *     task's primary output, the same address `/api/v1/common/download-url`
-         *     would issue. `409` while the task is still queued or running; `404`
-         *     when the task failed or has no downloadable output.
+         * @description Needs `read_tasks`. Redirects (307) to a short-lived URL of the first output. 404 `not_found` for an
+         *     unknown ID; 409 `not_ready` while there is no available output (not finished, failed, or removed).
          */
         get: operations["downloadVideoContent"];
         put?: never;
@@ -977,134 +814,393 @@ export interface paths {
         trace?: never;
     };
 }
-export type webhooks = Record<string, never>;
+export interface webhooks {
+    "task.succeeded": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A task finished successfully
+         * @description Sent to the task's `webhookUrl` (signed with the account webhook signing key) and to registered
+         *     account webhook endpoints (signed with that endpoint's secret).
+         *
+         *     Verify `X-SparkRay-Signature` = `v1=` + hex(HMAC-SHA256(secret, `<X-SparkRay-Timestamp>` + `.` +
+         *     raw request body)) against the raw body bytes, with a constant-time comparison. During a secret
+         *     rotation `X-SparkRay-Previous-Signature` carries the signature made with the previous secret; accept
+         *     the delivery if either header matches. Reject timestamps outside a tolerance (default 300 seconds).
+         *
+         *     Delivery: 5 second timeout, redirects are not followed, public HTTPS destinations only. A failed
+         *     delivery may be retried. Answer 2xx quickly, deduplicate on `X-SparkRay-Delivery`, and re-read
+         *     `GET /v1/tasks/{taskId}` for the authoritative record. A re-delivery never re-runs or re-bills a task.
+         */
+        post: operations["webhookTaskSucceeded"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "task.failed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A task ended without success
+         * @description Covers the terminal states `failed`, `expired` and `canceled`; read `state`. Headers, signature and
+         *     delivery rules are the same as for `task.succeeded`.
+         */
+        post: operations["webhookTaskFailed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "webhook.test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test delivery to a registered endpoint
+         * @description Sent on request to a registered account webhook endpoint, signed with that endpoint's secret.
+         */
+        post: operations["webhookTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+}
 export interface components {
     schemas: {
-        FundingGrantItem: {
-            id: string;
-            name: string;
-            amountUsd: string;
-            availableUsd: string;
-            heldUsd: string;
-            spentUsd: string;
-            status: string;
-            /** Format: date-time */
-            startsAt: string;
-            /** Format: date-time */
-            expiresAt?: string | null;
-            /** @description Empty means all models. */
-            modelSlugs: string[];
-            customerMemo: string;
-            /** Format: date-time */
-            createdAt: string;
-        };
-        CreditFacilityItem: {
-            enabled: boolean;
-            /** @description Approved ceiling */
-            limitUsd: string;
-            availableUsd: string;
-            /** @description Outstanding settled principal. */
-            usedUsd: string;
-            /** @description Credit reserved for accepted tasks. */
-            heldUsd: string;
-            /** Format: date-time */
-            expiresAt?: string | null;
-            status: string;
-            /** Format: int64 */
-            version: number;
-        };
-        FundingOverview: {
-            /** @description Net wallet available balance; may be negative for approved credit consumption or external payment recovery. */
-            balanceUsd: string;
-            heldUsd: string;
-            /** @description Available prepaid balance in USD. */
-            prepaidAvailableUsd: string;
-            /** @description Active available grants; model applicability is checked at task admission. */
-            grantAvailableUsd: string;
-            /** @description External payment recovery shortfall that cannot be covered by grants or credit. */
-            cashShortfallUsd: string;
-            credit: components["schemas"]["CreditFacilityItem"];
-            grants: components["schemas"]["FundingGrantItem"][];
-            grantsHasMore: boolean;
-        };
         EnvelopeBase: {
             code: number;
             msg: string;
-            /** @description Correlation identifier. Include it in support requests. */
-            request_id: string;
+            /** @description Correlation ID, also sent as `X-SparkRay-Request-Id`. Include it in support requests. */
+            request_id?: string;
         };
         ErrorEnvelope: components["schemas"]["EnvelopeBase"] & {
             /**
-             * @description Business code. `40003`: an uploaded file's actual size, media type or signature does not match its upload ticket (file commit). `40004`: the request is valid but no deployment can serve this exact parameter combination; change the named parameter and retry. `503`: a dependency is temporarily unavailable (for example a list or usage query timed out, or inline image storage failed); honour `Retry-After` when present. `50301`: the model has no usable deployment or effective price right now. `50302`: a synchronous generation (streaming) failed upstream and the charge was refunded. Retry with a **new** `Idempotency-Key` — the original key replays the same failure, so a transport-level retry that keeps the key can never succeed. `40301`: this key is not allowed to call this model — check the key's model restrictions in the Console. `40302`: the caller's address is not in this key's IP allow-list. `40303`: the request comes from a region this service is not offered in; the message deliberately does not state how that is determined, and neither does this description. `40310`: the account has not verified its email address yet, so it cannot run models. Open the verification link that was emailed at sign-up, or send a new one from the Console; the key starts working as soon as the address is verified, with no change on your side.
-             * @enum {integer}
+             * @description Business code. Values: 400, 401, 403, 404, 409, 410, 413, 429, 500, 503 (same as the HTTP status) and 40004 unsupported parameter (HTTP 400), 40201 insufficient balance (402), 40202 spend cap exceeded (402), 40301 model not allowed for this key (403), 40302 client IP not allowed (403), 40901 price changed (409), 42901 too many active tasks (429). Errors relayed from the model service may carry other codes; fall back to the HTTP status class.
+             * @example 400
+             * @example 40004
+             * @example 40201
+             * @example 40202
+             * @example 40301
+             * @example 40302
+             * @example 40901
+             * @example 42901
              */
-            code?: 400 | 40003 | 40004 | 401 | 40201 | 40202 | 403 | 40301 | 40302 | 40303 | 40310 | 404 | 409 | 40901 | 413 | 429 | 500 | 503 | 50301 | 50302;
-            /** @description Human-readable explanation, English unless `Accept-Language` or the account's API error language selects another supported language. Never parse it; branch on `code`. */
+            code?: number;
+            /** @description Human-readable English text. Do not parse it. */
             msg?: string;
-            /** @description Present only when the failure carries a machine-readable reason; otherwise absent. `code`, the HTTP status and `msg` are the same with or without it. `asset_library_locked` (400): the asset library opens after the first top-up. `asset_library_full` (400): the allowance is full. `asset_file_too_large` (400): the file is above the plan's per-file limit. `asset_daily_limit` (429): the daily number of new assets is reached; honour `Retry-After`. `asset_storage_full` (503): storage is full across the platform. `asset_permission_denied` (403): the caller's team role does not allow this change. `asset_workspace_forbidden` (403): this key or workspace cannot reach that library. New values may be added; treat unknown values like an absent reason. */
+            /** @description Present only when the failure carries a machine-readable cause. */
             data?: {
-                /** @enum {string} */
-                reason: "asset_library_locked" | "asset_library_full" | "asset_file_too_large" | "asset_daily_limit" | "asset_storage_full" | "asset_permission_denied" | "asset_workspace_forbidden" | "asset_entity_name_taken";
+                /**
+                 * @description `INVALID_FILTER` (400) bad time range, filter or cursor. `ASSET_UNAVAILABLE` (400 on quote, 410 on download / assets) a referenced upload, asset or output is not available. `QUOTE_REQUIRED` (400) retry `expectedCost` is not a positive decimal. `RETRY_UNAVAILABLE` (409) the source task cannot be retried. `RETRY_IN_BATCH` (409) retry the batch line instead. `LIBRARY_FULL` (409) the asset library is full. `CONFLICT` (409) the request does not match a saved operation. Treat unknown values like an absent cause.
+                 * @enum {string}
+                 */
+                reason: "ASSET_UNAVAILABLE" | "CONFLICT" | "INVALID_FILTER" | "LIBRARY_FULL" | "QUOTE_REQUIRED" | "RETRY_IN_BATCH" | "RETRY_UNAVAILABLE";
             };
         };
-        CreateTaskRequest: {
-            /** @description Exact `model` value from the model catalog. */
+        OpenAIErrorBody: {
+            error: {
+                message: string;
+                /**
+                 * @description `authentication_error` (401), `permission_error` (403), `insufficient_quota` (402), `rate_limit_error` (429), `invalid_request_error` (400 / 404 / 409), `api_error` (any status). Errors relayed from the model service may use other values.
+                 * @example authentication_error
+                 * @example permission_error
+                 * @example insufficient_quota
+                 * @example rate_limit_error
+                 * @example invalid_request_error
+                 * @example api_error
+                 */
+                type: string;
+                /**
+                 * @description Produced by SparkRay: `invalid_api_key` (401), `unauthorized` (401), `forbidden` (403, missing capability or IP not allowed), `model_not_allowed` (403), `spend_cap_exceeded` (402), `insufficient_balance` (402), `rate_limit_exceeded` (429), `invalid_request` (400), `invalid_body` (400), `task_creation_failed` (status preserved; see `POST /v1/tasks`), `video_create_failed` (status preserved), `not_found` (404), `model_not_found` (404), `not_ready` (409), `purge_failed` (404 / 409 / 503), `unavailable` (503), `service_unavailable` (503), `billing_error`, `upstream_error` (502 or relayed status), `upstream_unavailable` (502), `upstream_read_error` (502), `media_mirror_failed` (502), `invalid_response` (500).
+                 * @example invalid_api_key
+                 * @example forbidden
+                 * @example spend_cap_exceeded
+                 * @example rate_limit_exceeded
+                 * @example invalid_request
+                 * @example task_creation_failed
+                 * @example not_found
+                 * @example model_not_found
+                 * @example purge_failed
+                 * @example unavailable
+                 * @example upstream_error
+                 */
+                code: string;
+                /** @description Always null for errors produced by SparkRay. */
+                param?: null | string;
+            };
+        };
+        AnthropicErrorBody: {
+            /** @constant */
+            type: "error";
+            error: {
+                type: string;
+                message: string;
+            };
+        };
+        /** @description Decimal USD amount as a string (up to nine fractional digits). Never parse it as a binary float. */
+        USDString: string;
+        /** @description One task, as returned by every task read on both surfaces. */
+        TaskRecord: {
+            taskId: string;
+            /** @description Public model ID. */
             model: string;
-            /** @description Validated against the selected model's inputSchema. Declared image fields accept public HTTPS URLs, committed sparkray:// file URIs, legacy persona image references sparkray://p/<id> (personas became characters in your personal asset library on 2026-10-12; these references keep resolving to the same images, only in your personal library and only with API keys you created in your personal workspace, so team workspace keys, another account's id and an unknown id all get the same rejection, and they are refused in video, audio and file fields), saved assets as sparkray://a/<id> in the media field of the matching kind (the asset must be in the library of the key's workspace: a personal key uses your personal library, a team key uses that team's library; any other asset gets the same rejection as an unknown id), or standard Base64 Data URIs (image/jpeg, image/png, image/webp, image/gif). Inline images are limited to 1048576 decoded bytes and 8388608 pixels each, 8192 pixels per side, and 16 images / 16777216 pixels in total. The complete JSON request must fit within 2097152 bytes. Model-specific limits still apply. Bare Base64, SVG and inline audio/video are not accepted; use HTTPS or file uploads instead. Inline images are stored as account-bound uploaded files; returned input contains file URIs, never the original Base64 bytes. Quote validation does not upload or reserve funds. If the model's inputSchema declares `seed` and you omit it, we pick a random seed for this task, so two identical requests do not come back with the same output. The chosen seed is returned in the task's `input`; pass it back to hold the draw steady (a fixed seed keeps runs comparable, it does not guarantee an identical result). On the few models that cannot honour `seed` on every request, we still vary it where it applies but do not echo it. A `seed` you send yourself is always used as given. Models that offer an economy route declare the boolean `official_fallback` (default `true`): the request runs on the economy route first and, if that fails and the field is `true`, is retried once on the official route. The hold is the highest price the request can be billed at (the official price while the fallback is allowed); you are billed the price of the route that actually produced the result and the rest of the hold is released. With `false`, only the economy route is tried and the hold is the economy price. */
+            /**
+             * @description Terminal states are `succeeded`, `failed`, `expired` and `canceled`.
+             * @enum {string}
+             */
+            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
+            /** @description The reservation while `settled` is false; the final charge once `settled` is true. */
+            cost: components["schemas"]["USDString"];
+            settled: boolean;
+            /** Format: date-time */
+            createdAt: string;
+            /**
+             * Format: date-time
+             * @description `createdAt` plus 20 minutes.
+             */
+            deadlineAt: string;
+            /** Format: date-time */
+            completedAt?: string;
+            /**
+             * @description `present` content is stored; `expired` removed by the retention schedule; `purged` removed with a purge call. Terminal and downloadable are separate facts: check `output` and `contentState`.
+             * @enum {string}
+             */
+            contentState: "present" | "expired" | "purged";
+            /**
+             * @description Present together with `purgedAt`.
+             * @enum {string}
+             */
+            contentRemovedBy?: "user" | "system";
+            /** Format: date-time */
+            purgedAt?: string;
+            retention: components["schemas"]["TaskRetention"];
+            /** @description The submitted model input; present only while it is retained. */
+            input?: {
+                [key: string]: unknown;
+            };
+            output?: components["schemas"]["TaskOutput"];
+            /**
+             * @description `review_pending` with a non-terminal state means the submission is being verified: the task exists; keep the ID, keep polling, never resubmit. `submission_rejected` (state `failed`, settled) means it was rejected before running and the reservation was released. Other values describe a failure reported while running; treat unknown values as a generic failure.
+             * @example review_pending
+             * @example submission_rejected
+             */
+            errorCode?: string;
+            errorMessage?: string;
+            /** @description Present on a task created by retry. */
+            sourceTaskId?: string;
+        };
+        TaskRetention: {
+            /**
+             * Format: date-time
+             * @description When outputs are scheduled for removal.
+             */
+            outputsExpireAt: string;
+            /**
+             * Format: date-time
+             * @description When the stored input is scheduled for removal.
+             */
+            promptsExpireAt: string;
+            /** @enum {string} */
+            source: "platform";
+        };
+        /** @description Model-specific result JSON, present only for a succeeded task whose outputs are retained and not purged. Do not assume one shape: result lists commonly appear under one of `assets`, `images`, `videos`, `audios`, `outputs`, `files`, `resultUrls`, `urls` or `data`. Media URLs are short-lived. */
+        TaskOutput: {
+            assets?: components["schemas"]["TaskOutputAsset"][];
+        } & {
+            [key: string]: unknown;
+        };
+        /** @description One output entry when the model reports outputs as objects. Every field is optional. */
+        TaskOutputAsset: {
+            /** @description Output key accepted by `POST /api/v1/common/download-url`. */
+            key?: string;
+            /**
+             * Format: uri
+             * @description Short-lived URL. Never persist it.
+             */
+            url?: string;
+            /** Format: date-time */
+            expiresAt?: string;
+            mime?: string;
+            width?: number;
+            height?: number;
+            role?: string;
+            pending?: boolean;
+            unavailable?: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        TaskRecordEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["TaskRecord"];
+        };
+        CreateTaskRequest: {
+            /** @description Model ID from the catalog. */
+            model: string;
+            /**
+             * @description Model-specific parameters, validated against the model's input schema.
+             * @default {}
+             */
             input: {
                 [key: string]: unknown;
             };
+            /** @description Optional guard: the quoted `amountUsd`, sent unchanged. If the amount the server would reserve is higher, the request is rejected with 409 and nothing is created. */
+            expectedCost?: components["schemas"]["USDString"];
             /**
              * Format: uri
-             * @description Optional public HTTPS endpoint for terminal task delivery. `http://` URLs are rejected: the delivery carries the prompt and signed result links. Explicit ports other than 443 and 80 are rejected, and URL credentials are rejected. The hostname must resolve to public IP addresses and is checked again when connecting. Invalid values return HTTP 400 with code 400, msg "Invalid callback URL", and request_id.
+             * @description Optional public HTTPS URL for `task.succeeded` / `task.failed`. No credentials, no fragment, no private, loopback or local hosts.
+             */
+            webhookUrl?: string;
+            /**
+             * Format: uri
+             * @description Alias of `webhookUrl`.
              */
             callBackUrl?: string;
-            /** @description Signed quote returned by jobs/quote for this same account, API key and request. Does not replace Idempotency-Key. */
-            quoteId?: string;
-            /** @description Confirmed amount to reserve, with up to nine decimal places. A changed price returns business code 40901 before reservation. */
-            expectedCost?: components["schemas"]["USDString"];
+            /**
+             * Format: uri
+             * @description Alias of `webhookUrl`.
+             */
+            webhook_url?: string;
+            /** @description Body fallback for the `Idempotency-Key` header; the header wins. */
+            idempotencyKey?: string;
         };
-        TaskQuoteResponse: {
-            quoteId: string;
-            /** @description Resolved endpoint model identifier. */
+        UnifiedTaskAccepted: {
+            taskId: string;
+            /** @description Same value as `taskId`. */
+            id: string;
             model: string;
+            /**
+             * @description `queued` or `running` for a new task; a same-key replay reports the current state.
+             * @enum {string}
+             */
+            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
+            /** @description Amount reserved (held), not the final charge. */
             estimatedCost: components["schemas"]["USDString"];
-            maxCharge: components["schemas"]["USDString"];
-            /** @constant */
-            currency: "USD";
-            /** @description Estimated billable quantity. */
-            quantity: string;
-            unit: string;
             /** Format: date-time */
-            expiresAt: string;
-            /** @description Present only for models with an economy route (`official_fallback`). What you are charged when the economy route produces the result. `estimatedCost` and `maxCharge` remain the amount held, which is the most you can be charged with the official fallback allowed. */
-            expectedCharge?: components["schemas"]["USDString"];
-            /** @description Present only for models with an economy route. The routes this request can be billed at, economy first. `[economy]` when `official_fallback` is `false`; `[official]` when the request uses an option only the official route supports. */
-            billingRoutes?: ("economy" | "official")[];
+            createdAt: string;
         };
-        TaskQuoteEnvelope: components["schemas"]["EnvelopeBase"] & {
-            data: components["schemas"]["TaskQuoteResponse"];
+        UnifiedTaskList: {
+            /** @constant */
+            object: "list";
+            data: components["schemas"]["TaskRecord"][];
+            has_more: boolean;
+            /** @description `""` when there is no next page. */
+            next_cursor: string;
         };
         CreateTaskResponse: {
             taskId: string;
             /**
-             * Format: date-time
-             * @description Server execution deadline fixed at acceptance; not a local wait timeout or result URL expiry. Idempotent replays retain the original deadline.
-             */
-            deadlineAt: string;
-            /**
-             * @description `queued` for a new submission; an idempotent replay reports the original task's current state.
+             * @description `queued` or `running` for a new task; a same-key replay reports the current state.
              * @enum {string}
              */
             state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
-            /** @description Funds held when the task is accepted and the maximum customer charge for that task. Unused funds are released and no later amount is collected above the hold. */
+            /** @description Amount reserved (held), not the final charge. */
             estimatedCost: components["schemas"]["USDString"];
+            /**
+             * @description Present only on HTTP 202. The task exists and is being verified; keep polling, never resubmit.
+             * @constant
+             */
+            pendingVerification?: true;
+        };
+        CreateTaskEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @enum {string} */
+            msg?: "success" | "accepted";
+            data: components["schemas"]["CreateTaskResponse"];
+        };
+        TaskQuoteRequest: {
+            model: string;
+            /** @default {} */
+            input: {
+                [key: string]: unknown;
+            };
+        };
+        TaskQuoteResponse: {
+            /** Format: date-time */
+            serverTime: string;
+            /** @description Public model ID. */
+            model: string;
+            /** @description Amount that would be reserved for this exact input. Usable only when present, a valid decimal and greater than zero; otherwise treat the quote as having no price and do not create the task. */
+            amountUsd: string;
+            /** @description Same value as `amountUsd`. */
+            amount: string;
+            /** @constant */
+            currency: "USD";
+            /** @description Billing unit. */
+            unit: string;
+            /** @description Billable quantity in `unit`. */
+            quantity: string;
+            /** @constant */
+            priceType: "estimate";
+            billingMode?: string;
+            /** @description Price tier that applies to this input. */
+            variant?: string;
+            /** @description Price per unit in USD. */
+            unitPrice?: string;
+            unitAmount?: string;
+            /** @description Present for some models; the expected amount. */
+            expectedAmountUsd?: string;
+            /** @description Present for some models; the worst-case amount. */
+            maxAmountUsd?: string;
+            /** @description Present while a time-limited price applies; the regular amount. */
+            regularAmountUsd?: string;
+            offerLabel?: string;
+            offerPercent?: string;
+            /** Format: date-time */
+            offerEndsAt?: string;
+            billingRoutes?: string[];
+        };
+        TaskQuoteEnvelope: components["schemas"]["EnvelopeBase"] & {
+            data: components["schemas"]["TaskQuoteResponse"];
+        };
+        StreamTaskRequest: {
+            model: string;
+            /** @description Chat-completion parameters such as `messages` and `max_tokens`. */
+            input?: {
+                [key: string]: unknown;
+            };
         };
         TaskActionRequest: {
             taskId: string;
         };
-        RetryTaskResponse: components["schemas"]["CreateTaskResponse"] & {
+        RetryTaskRequest: {
+            taskId: string;
+            /** @description Optional guard; when sent it must be a positive decimal. */
+            expectedCost?: components["schemas"]["USDString"];
+        };
+        RetryTaskResponse: {
+            /** @description The new task. */
+            taskId: string;
             sourceTaskId: string;
+            /** @enum {string} */
+            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
+            /** @description Amount reserved for the new task. */
+            estimatedCost: components["schemas"]["USDString"];
         };
         RetryTaskEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1115,27 +1211,20 @@ export interface components {
         };
         TaskPurgeResponse: {
             taskId: string;
-            /**
-             * @description `purged` after a successful destroy, and on any idempotent repeat. Still `present` means this call removed nothing and may be retried later; the reason is deliberately not disclosed.
-             * @enum {string}
-             */
-            contentState: "present" | "expired" | "purged";
+            /** @enum {string} */
+            contentState: "purged";
+            /** @enum {string} */
+            contentRemovedBy: "user";
             /**
              * Format: date-time
-             * @description Time of the **first** destroy, not of this call.
+             * @description Time of the first purge.
              */
-            purgedAt?: string;
+            purgedAt: string;
             /**
-             * @description Omitted while `contentState` is `present`.
-             * @enum {string}
-             */
-            contentRemovedBy?: "user" | "system";
-            /**
-             * @description Always true. Destroying content never changes the ledger, the charged amount, or any other billing fact. It is stated explicitly because it is the one thing a caller is likely to get wrong about an endpoint named "purge".
+             * @description Billing records are never removed.
              * @constant
              */
             billingRetained: true;
-            /** @description True while the background sweep has not finished removing the stored media objects. */
             mediaDeletionPending: boolean;
         };
         TaskPurgeEnvelope: components["schemas"]["EnvelopeBase"] & {
@@ -1145,207 +1234,12 @@ export interface components {
             msg?: "success";
             data: components["schemas"]["TaskPurgeResponse"];
         };
-        CreateTaskEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: components["schemas"]["CreateTaskResponse"];
-        };
-        /** @description First-party result metadata. Ready assets include directly usable temporary URLs; no download-ticket request is needed. Poll again to refresh an expired URL. Temporary URLs are bearer access grants; never attach your API key when fetching them. */
-        TaskOutput: {
-            /** @description Text result (chat */
-            text?: string;
-            transcript?: components["schemas"]["TaskTranscript"];
-            assets?: components["schemas"]["TaskOutputAsset"][];
-        } & {
-            [key: string]: unknown;
-        };
-        /** @description Structured transcription result, present only on speech-to-text endpoints that return it. `text` above stays the plain transcript; this object adds timing and language details. Erased together with the rest of the task output on the prompt-retention schedule. */
-        TaskTranscript: {
-            /** @description Full transcript. */
-            text?: string;
-            /** @description Detected language, as reported by the model (for example en). */
-            language?: string;
-            /** @description Detected language code (ISO 639-3, for example eng) when available. */
-            languageCode?: string;
-            /** @description Confidence of the detected language */
-            languageProbability?: number;
-            /** @description Length of the transcribed audio in seconds. */
-            durationSeconds?: number;
-            words?: components["schemas"]["TaskTranscriptWord"][];
-            /** @description Present when multichannel transcription was requested; one entry per audio channel. */
-            channels?: components["schemas"]["TaskTranscriptChannel"][];
-        };
-        TaskTranscriptWord: {
-            text: string;
-            /** @description Start time in seconds from the beginning of the audio. */
-            start: number;
-            /** @description End time in seconds. */
-            end: number;
-            /** @description Segment type (for example word) when the model reports one. */
-            type?: string;
-            /** @description Speaker label; only present when the model performs speaker separation. */
-            speakerId?: string;
-        };
-        TaskTranscriptChannel: {
-            /** @description Zero-based channel index. */
-            index: number;
-            text?: string;
-            language?: string;
-            languageCode?: string;
-            words?: components["schemas"]["TaskTranscriptWord"][];
-        };
-        TaskOutputAsset: {
-            /** @description Compatibility identifier for optional download-url requests. */
-            key?: string;
-            /**
-             * Format: uri
-             * @description First-party signed GET URL
-             */
-            url?: string;
-            /**
-             * Format: date-time
-             * @description Expiry of this URL
-             */
-            expiresAt?: string;
-            mime?: string;
-            width?: number;
-            height?: number;
-            durationSeconds?: number;
-            /** Format: int64 */
-            bytes?: number;
-            role?: string;
-            pending?: boolean;
-            unavailable?: boolean;
-            /** @description Present only on layer decomposition results. The first asset is the base image (the source with the separated elements removed, `zIndex` 0); every other asset is one transparent PNG layer. Stack them by ascending `zIndex` to rebuild the picture. `boundingBox` is `[x1, y1, x2, y2]` in base-image pixels and places the layer on the base (scale the layer to that box); it is absent on the base image and on models that do not report positions, in which case the layers can still be used as standalone cut-outs. `name` is the model's label for the layer when it gives one. */
-            layer?: {
-                zIndex: number;
-                name?: string;
-                boundingBox?: number[];
-            };
-        } & {
-            [key: string]: unknown;
-        };
-        TaskRecord: {
-            taskId: string;
-            /** @description Present when this task was created by explicit retry. */
-            sourceTaskId?: string;
-            model: string;
-            /** @enum {string} */
-            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
-            /** @description Normalized model input; inline images become account-bound file URIs. Includes the random `seed` we picked when you omitted one (see CreateTaskRequest.input). Omitted after retention redaction. */
-            input?: {
-                [key: string]: unknown;
-            };
-            output?: components["schemas"]["TaskOutput"];
-            /**
-             * @description Stable SparkRay failure identifier from a closed set; never an internal diagnostic code. The set is closed: any other value a client sees should be handled as `upstream_failed`.
-             * @enum {string}
-             */
-            errorCode?: "invalid_request" | "unsupported_combination" | "content_rejected" | "rate_limited" | "upstream_unavailable" | "generation_failed" | "timeout" | "invalid_asset" | "upstream_failed";
-            /** @description Human-readable failure reason. When the model service reported a specific reason (for example a corrupted reference image or a copyright restriction on generated audio), that reason is returned in English with internal service names, hosts, URLs, request and task IDs, error-code suffixes and account or billing details removed; otherwise a normalized message that follows the same language selection as `msg`. `errorCode` never changes and remains the value to branch on. */
-            errorMessage?: string;
-            cost: components["schemas"]["USDString"];
-            /** @description When false, `cost` is the held estimate. When true, `cost` is the final charge. On success the final charge is capped at that hold; unused funds are released. Failed or expired tasks normally release the hold in full; the one exception is a `content_rejected` task on a model whose page states that such refusals are billed, which is settled at the accepted estimate. */
-            settled: boolean;
-            /**
-             * @description Present only for models with an economy route, once billing settled a charge for the task: every succeeded task (even when the final charge is zero) and a `content_rejected` task settled at the accepted estimate under the model's stated refusal billing. `economy`: the economy route ran it and the economy price applied. `official`: the official fallback ran it and the official price applied. Omitted while unsettled, for tasks whose hold was released in full (failed, expired) and for every other model.
-             * @enum {string}
-             */
-            billingRoute?: "economy" | "official";
-            /** Format: date-time */
-            createdAt: string;
-            /**
-             * Format: date-time
-             * @description Server execution deadline. Present in current responses; historical stored webhook events may omit it. Not the result retention or URL expiry time.
-             */
-            deadlineAt?: string;
-            /** Format: date-time */
-            completedAt?: string;
-            /**
-             * @description Whether the task content is still stored, and why it is not. `expired` means the retention policy removed it; `purged` means the account owner destroyed it with `purgeTask`. The two are deliberately distinct: telling a customer their own deletion was an expiry reads as the platform losing their data.
-             * @enum {string}
-             */
-            contentState?: "present" | "expired" | "purged";
-            /**
-             * @description Present only once content has been removed. Omitted while `contentState` is `present`.
-             * @enum {string}
-             */
-            contentRemovedBy?: "user" | "system";
-            /**
-             * Format: date-time
-             * @description Present only for a task destroyed with `purgeTask`. Expiry does not set it.
-             */
-            purgedAt?: string;
-            retention?: components["schemas"]["TaskRetention"];
-        };
-        /** @description When this task's content is scheduled to be removed, and which layer decided it. Omitted for tasks created before per-task retention existed; those follow the platform maximum. */
-        TaskRetention: {
-            /**
-             * Format: date-time
-             * @description When the generated media objects and the result payload are removed. Before the task finishes this is measured from acceptance; when the task reaches a terminal state it is re-based on the completion time using the same window, so it only ever moves later, never earlier.
-             */
-            outputsExpireAt: string;
-            /**
-             * Format: date-time
-             * @description When the stored request text is erased. The task row, its state, amounts and request_id remain.
-             */
-            promptsExpireAt: string;
-            /**
-             * @description Which layer actually constrained the value: the per-request `X-SparkRay-Retention` header, the account setting, or the platform maximum. A request that sends the header and still sees `account` has an account setting that is already shorter than it asked for.
-             * @enum {string}
-             */
-            source: "header" | "account" | "platform";
-        };
-        TaskRecordEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: components["schemas"]["TaskRecord"];
-        };
-        /**
-         * @deprecated
-         * @description Version 1 compatibility callback. New integrations must use version 2.
-         */
-        LegacyWebhookPayload: {
-            task_id: string;
-            model: string;
-            /** @enum {string} */
-            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
-            output?: {
-                [key: string]: unknown;
-            };
-            error_code?: string;
-            error_message?: string;
-            cost: components["schemas"]["USDString"];
-            /** Format: date-time */
-            created_at: string;
-        };
-        APIKeyTaskItem: {
-            taskId: string;
-            /** @description The `X-Request-Id` of the request that created this task. Synchronous text calls (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, Gemini, `/api/v1/jobs/stream`) can be matched to their task with it, or with the `X-SparkRay-Task-Id` response header. Omitted when no request id was recorded. */
-            requestId?: string;
-            /** @description Public model identifier. */
-            model: string;
-            /** @enum {string} */
-            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
-            /** @description Final charged USD if settled; otherwise the current held estimate. */
-            cost: components["schemas"]["USDString"];
-            settled: boolean;
-            /** Format: date-time */
-            createdAt: string;
-            /** Format: date-time */
-            deadlineAt: string;
-            /** Format: date-time */
-            completedAt?: string;
-        };
+        APIKeyTaskItem: components["schemas"]["TaskRecord"];
         APIKeyTaskListResponse: {
             items: components["schemas"]["APIKeyTaskItem"][];
             hasMore: boolean;
-            /** @description Present only when hasMore is true. */
-            nextCursor?: string;
+            /** @description `""` when there is no next page. */
+            nextCursor: string;
         };
         APIKeyTaskListEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1354,49 +1248,40 @@ export interface components {
             msg?: "success";
             data: components["schemas"]["APIKeyTaskListResponse"];
         };
-        APIKeyUsageResponse: {
-            /** Format: date */
-            from: string;
-            /** Format: date */
-            to: string;
-            /** @constant */
-            currency: "USD";
-            /** Format: int64 */
-            totalCalls: number;
-            totalSpend: components["schemas"]["USDString"];
-            days: components["schemas"]["UsageDayItem"][];
-            models: components["schemas"]["UsageModelItem"][];
-        };
-        UsageDayItem: {
-            /** Format: date */
-            day: string;
-            /** Format: int64 */
-            calls: number;
-            /** Format: int64 */
-            succeeded: number;
-            /** Format: int64 */
-            failed: number;
-            spend: components["schemas"]["USDString"];
-        };
-        UsageModelItem: {
-            /** @description Public model identifier. */
+        WebhookTaskEvent: {
+            /** @enum {string} */
+            event: "task.succeeded" | "task.failed";
+            taskId: string;
             model: string;
-            /** Format: int64 */
-            calls: number;
-            /** Format: int64 */
-            succeeded: number;
-            /** Format: int64 */
-            failed: number;
-            spend: components["schemas"]["USDString"];
+            /** @enum {string} */
+            state: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
+            settled: boolean;
+            /** @description Final charge of the task. */
+            cost: components["schemas"]["USDString"];
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            completedAt?: string;
+            output?: components["schemas"]["TaskOutput"];
+            errorCode?: string;
+            errorMessage?: string;
         };
-        APIKeyUsageEnvelope: components["schemas"]["EnvelopeBase"] & {
-            data: components["schemas"]["APIKeyUsageResponse"];
+        WebhookTestEvent: {
+            /** @constant */
+            event: "webhook.test";
+            /** @constant */
+            test: true;
+            /** @constant */
+            version: 1;
         };
         Balance: {
-            funding?: components["schemas"]["FundingOverview"];
+            /** @description Same value as `available`. */
+            balance: components["schemas"]["USDString"];
             available: components["schemas"]["USDString"];
+            /** @description Reserved for tasks that have not settled yet. */
             held: components["schemas"]["USDString"];
-            total: components["schemas"]["USDString"];
+            /** @constant */
+            currency: "USD";
         };
         BalanceEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1405,166 +1290,93 @@ export interface components {
             msg?: "success";
             data: components["schemas"]["Balance"];
         };
-        APIModelPrice: {
-            /** @description Price tier key. Empty when the model has a single price. When one input field sets the price, it is that field's value as is (for example `720p`). When several fields do, it is `field=value` pairs sorted by field name and joined with `;` (for example `duration=5;resolution=720p`), with values URL-encoded; `~` stands for an optional field that was not sent and has no default. */
-            variant: string;
-            /** @enum {string} */
-            unit: "per_image" | "per_second" | "per_request" | "per_1k_tokens" | "per_1k_characters";
-            price: components["schemas"]["USDString"];
-            regularPrice?: components["schemas"]["USDString"];
-            offerLabel?: string;
-            offerPercent?: string;
-            /** Format: date-time */
-            offerEndsAt?: string;
-            /** @constant */
-            currency: "USD";
-            /** @description Present only for models with an economy route. `price` is then the economy-route price and this is the same tier's official price: the most a request is charged when `official_fallback` is `true` and the economy route fails. */
-            officialFallbackPrice?: components["schemas"]["USDString"];
+        UsageBucket: {
+            calls: number;
+            succeeded: number;
+            /** @description Failed and expired tasks. */
+            failed: number;
+            spend: components["schemas"]["USDString"];
         };
-        APIModel: {
-            /**
-             * @description Preferred callable identifier in publisher/model/task form. Image editing uses the edit suffix; previously published identifiers remain accepted.
-             * @example bytedance/seedream-5.0-lite/edit
-             */
+        UsageDayItem: components["schemas"]["UsageBucket"] & {
+            /** Format: date */
+            day: string;
+        };
+        UsageModelItem: components["schemas"]["UsageBucket"] & {
             model: string;
-            /** @description Stable product-family identifier; endpoint variants are listed in `tasks` and expressed by `inputSchema`. */
-            family: string;
-            displayName: string;
-            /** @description Model creator/author identifier, such as the research lab that built the model. */
-            provider: string;
-            /** @enum {string} */
-            modality: "image" | "video" | "audio" | "text";
-            /** @description The internal task classification of this one endpoint. Always exactly one element, and it is not always the suffix of `model`: image editing endpoints are published as `.../edit` but classified as `image-to-image`, because renaming the call did not reclassify the work. Use `model` to call, and `tasks[0]` only to group or filter. Other values match their suffix: `text-to-image`, `text-to-video`, `image-to-video`, `reference-to-video`, `video-edit`, `video-extend`, `video-analyze`, `character-animation`, `talking-avatar`, `lip-sync`, `video-to-audio` (returns the same video with a generated sound track), `frame-interpolation` (returns the same video at twice its frame rate, same length and audio), `layer-decomposition` (returns a base image plus transparent layers, see `TaskOutputAsset.layer`), `speech-to-text`, `chat`. New values appear as models are added, so treat the set as open. */
-            tasks: string[];
-            async: boolean;
+            /** Format: date-time */
+            lastUsedAt: string;
+        };
+        UsageOriginItem: components["schemas"]["UsageBucket"] & {
+            origin: string;
+        };
+        UsageKeyItem: components["schemas"]["UsageBucket"] & {
+            apiKeyId: string;
+        };
+        APIKeyUsageResponse: {
+            /** Format: date */
+            from: string;
             /**
-             * @description Which toolkit family this model belongs to (subject-swap for identity swaps; studio-tools for single-purpose image and video tools such as background removal or upscaling). Informational classification for catalogue grouping only; it does not participate in routing, pricing or authorization. Absent when the model is not part of a toolkit.
-             * @enum {string}
+             * Format: date
+             * @description Last day, inclusive.
              */
-            toolkit?: "subject-swap" | "studio-tools";
-            /** @description Absolute platform execution deadline before timeout/refund; not media output duration. */
-            taskTimeoutSeconds: number;
-            /** @description Maximum output duration the model schema allows, taken from the `maximum` of its `duration_seconds` property; omitted when that property is absent or has no declared maximum. Distinct from `taskTimeoutSeconds`, which is the platform execution deadline. */
-            maxOutputDurationSeconds?: number;
-            enabled: boolean;
-            available: boolean;
-            quantityField: string;
-            pricing: components["schemas"]["APIModelPrice"][];
-            startingPrice?: components["schemas"]["APIModelPrice"];
-            /** @description JSON Schema draft 2020-12 used by `createTask.input` validation and Playground rendering. Standard JSON Schema keywords validate. Presentation hints live only in a per-property `x-ui` object whose keys are snake_case and drawn from a closed set: `widget`, `order`, `label`, `placeholder`, `rows`, `step`, `unit`, `accept`, `max_size_mb`, `max_duration_seconds`, `max_total_duration_seconds`, `advanced`, `primary`, `affects_price`, `visible_when`, `enum_labels`, `reference_tokens`, `reference_sequence`, `reference_regions`, `mask`. `x-ui.order` is the only source of field order (descending first). `x-ui.widget` is one of `textarea`, `text`, `upload`, `multi-upload`, `select`, `radio`, `slider`, `number`, `switch`, `json`, `object-list`, `chat-messages`, `hidden`. Root-level composition is limited to `anyOf`, where every branch contains only `required`, and `allOf`, where each branch is `if` (`required` or `properties.*.const`) plus `then` (`required`); `oneOf`, `not` and `dependentSchemas` never appear. Unknown hints must be ignored. */
+            to: string;
+            /** @constant */
+            timeZone: "UTC";
+            totalCalls: number;
+            /** @description Settled charges only. */
+            totalSpend: components["schemas"]["USDString"];
+            /** @description Tasks not settled yet. */
+            pendingCalls: number;
+            /** @description Reservations of tasks not settled yet. */
+            heldUsd: components["schemas"]["USDString"];
+            days: components["schemas"]["UsageDayItem"][];
+            models: components["schemas"]["UsageModelItem"][];
+            origins: components["schemas"]["UsageOriginItem"][];
+            keys: components["schemas"]["UsageKeyItem"][];
+        };
+        APIKeyUsageEnvelope: components["schemas"]["EnvelopeBase"] & {
+            data: components["schemas"]["APIKeyUsageResponse"];
+        };
+        /** @description One price tier. */
+        APIModelPrice: {
+            variant?: string;
+            unit?: string;
+            price?: components["schemas"]["USDString"];
+            currency?: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** @description Catalog record of one model. Fields beyond `model` depend on the catalog and may grow; ignore unknown fields. */
+        APIModel: {
+            /** @description Callable model ID (contains `/`). */
+            model: string;
+            displayName?: string;
+            /** @description Model creator. */
+            provider?: string;
+            modality?: string;
+            tasks?: string[];
+            pricing?: components["schemas"]["APIModelPrice"][];
+            /** @description JSON Schema of `input`. */
             inputSchema?: {
                 [key: string]: unknown;
             };
-            /** @description Public model-catalog version label used to detect schema or metadata changes. */
-            version: string;
-            /** @enum {string} */
-            availability: "planned" | "available" | "preview" | "maintenance";
-            /** @description Closed capability and licensing vocabulary; clients should ignore unknown future IDs. */
-            badges: ("commercial_use" | "no_watermark" | "commercial_restricted" | "reference_input" | "audio_output" | "streaming" | "fast_tier" | "high_resolution" | "long_context")[];
-            /** @description Curated model identifiers suitable for alternatives or workflow steps. */
-            relatedModels: string[];
-            /** @description Inputs validated against this model's current input schema. */
             examples?: components["schemas"]["APIModelExample"][];
-            /** Format: date-time */
-            updatedAt: string;
+        } & {
+            [key: string]: unknown;
         };
         APIModelExample: {
-            id: string;
-            input: {
+            id?: string;
+            input?: {
                 [key: string]: unknown;
             };
-            sortWeight: number;
+        } & {
+            [key: string]: unknown;
         };
         APIModelList: {
-            total: number;
+            total?: number;
             items: components["schemas"]["APIModel"][];
-        };
-        ModelEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: components["schemas"]["APIModel"];
-        };
-        PublicCatalogEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: components["schemas"]["PublicCatalogList"];
-        };
-        PublicCatalogList: {
-            /** @description The locale the copy was resolved to. */
-            locale: string;
-            total: number;
-            items: components["schemas"]["PublicCatalogItem"][];
-        };
-        /** @description Evaluation view of one endpoint. Additional presentation fields are returned and documented in console-openapi.yaml. */
-        PublicCatalogItem: {
-            /** @description Same value as `slug`, under the field name `/api/v1/models` uses. This is the value `createTask.model` takes. */
-            model: string;
-            slug: string;
-            /** @description Previously published identifiers that still resolve to this endpoint. */
-            aliases?: string[];
-            family: string;
-            familyPageSlug?: string;
-            familyDisplayName?: string;
-            displayName: string;
-            /** @description The model's creator, for example `ByteDance`. Never an execution channel. */
-            provider: string;
-            /** @enum {string} */
-            modality: "image" | "video" | "audio" | "text";
-            /** @description Same values and meaning as APIModel.tasks, including the `edit` / `image-to-image` split. */
-            tasks: string[];
-            /**
-             * @description Which toolkit family this model belongs to (subject-swap for identity swaps; studio-tools for single-purpose image and video tools such as background removal or upscaling). Informational classification for catalogue grouping only; it does not participate in routing
-             * @enum {string}
-             */
-            toolkit?: "subject-swap" | "studio-tools";
-            async?: boolean;
-            /**
-             * @description Operator intent. `live` is the only status that can be callable.
-             * @enum {string}
-             */
-            status: "published" | "live" | "paused";
-            /** @description Whether a fully priced, routable execution path exists right now. A callable endpoint always has a price; an endpoint without a price is never callable. */
-            callable: boolean;
-            /** @description Standard-rate starting price, or absent when the endpoint is not currently sellable. It is never reported as `0`. */
-            price?: components["schemas"]["PublicCatalogPrice"] | null;
-        };
-        PublicCatalogPrice: {
-            /** @description Lowest tier's unit price as a decimal string. Decimal strings, not numbers, because these values are displayed and binary floats cannot represent them exactly. */
-            amount: string;
-            /** @description Billing unit identifier, for example per_image or per_second. */
-            unit: string;
-            /** @description The tier this price belongs to; absent when the model has one tier. */
-            variant?: string;
-            /** @description Number of currently effective tiers. Greater than one means this is a starting price. */
-            tiers: number;
-            /** @description Pre-discount price */
-            regularAmount?: string;
-            offerLabel?: string;
-            offerPercent?: string;
-            /** Format: date-time */
-            offerEndsAt?: string;
-            /** @description Standard per-million-token prices for text models. */
-            perMillionTokens?: {
-                input: string;
-                cachedInput?: string;
-                output: string;
-                cacheWrite?: string;
-            };
-            /** @description The model creator's own published price, present only when ours is at least 1% lower. It is not our pre-discount price. */
-            listPrice?: Record<string, never>;
-            /** @description Every priced tier of a per-second, per-image or per-request model, cheapest first (the first entry is the starting price). Absent for per-token models. `variant` is the raw tier key: a single value such as `720p`, or a compound key such as `generate_audio=false;resolution=1080p`. */
-            variants?: {
-                variant: string;
-                amount: string;
-                regularAmount?: string;
-                unit: string;
-                /** @description This tier's own reference price, under the same rules as listPrice above. */
-                listPrice?: Record<string, never>;
-            }[];
+        } & {
+            [key: string]: unknown;
         };
         ModelListEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1573,24 +1385,90 @@ export interface components {
             msg?: "success";
             data: components["schemas"]["APIModelList"];
         };
+        ModelEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["APIModel"];
+        };
+        /** @description Public catalog record of one model. Ignore unknown fields. */
+        PublicCatalogItem: {
+            model?: string;
+            slug?: string;
+            displayName?: string;
+            provider?: string;
+            modality?: string;
+            tasks?: string[];
+        } & {
+            [key: string]: unknown;
+        };
+        PublicCatalogList: {
+            locale?: string;
+            total?: number;
+            items?: components["schemas"]["PublicCatalogItem"][];
+        } & {
+            [key: string]: unknown;
+        };
+        PublicCatalogEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["PublicCatalogList"];
+        };
+        PublicCatalogItemEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["PublicCatalogItem"];
+        };
+        OpenAIModelList: {
+            /** @constant */
+            object: "list";
+            data: {
+                /** @description Model ID; contains `/`. */
+                id: string;
+                /** @constant */
+                object: "model";
+                /** @description Unix seconds of the response, not a release date. */
+                created: number;
+                /** @description Model creator. */
+                owned_by: string;
+                modality?: string;
+                tasks?: string[];
+            }[];
+        };
         UploadURLRequest: {
-            /** @enum {string} */
-            contentType: "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav" | "application/pdf" | "application/msword" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "application/vnd.ms-excel" | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "application/vnd.ms-powerpoint" | "application/vnd.openxmlformats-officedocument.presentationml.presentation" | "application/vnd.apple.keynote" | "application/vnd.apple.pages" | "application/vnd.apple.numbers" | "text/plain" | "text/markdown" | "application/octet-stream";
-            /** @description Images are limited to 10 MiB; supported audio/video and documents to 90 MiB; LoRA weights (application/octet-stream, a .safetensors file) to 2 GiB. */
-            bytes: number;
+            /**
+             * @description Media type of the file. The server does not restrict it here; whether a model accepts the file is decided when the task input is validated.
+             * @example image/png
+             * @example image/jpeg
+             * @example image/webp
+             * @example video/mp4
+             * @example audio/mpeg
+             */
+            contentType: string;
+            /** @description Declared size in bytes (at most 100 MiB). Recommended: when it is greater than zero, commit checks that the uploaded object has exactly this size. */
+            bytes?: number;
         };
         UploadURLResponse: {
             fileId: string;
-            /** @description Compatibility alias for the final URI; unusable until commit succeeds. */
+            /** @description The final URI; usable only after commit. */
             key: string;
             /** Format: uri */
             uploadUrl: string;
             /** @constant */
             method: "PUT";
+            /** @description Send exactly these headers with the PUT. */
             headers: {
                 [key: string]: string;
             };
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description When the upload URL stops working.
+             */
             expiresAt: string;
             maxBytes: number;
         };
@@ -1606,16 +1484,15 @@ export interface components {
             /** @constant */
             status: "ready";
             bytes: number;
-            /** @enum {string} */
-            contentType: "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav" | "application/pdf" | "application/msword" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "application/vnd.ms-excel" | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "application/vnd.ms-powerpoint" | "application/vnd.openxmlformats-officedocument.presentationml.presentation" | "application/vnd.apple.keynote" | "application/vnd.apple.pages" | "application/vnd.apple.numbers" | "text/plain" | "text/markdown";
+            contentType: string;
             sha256: string;
+            /** @description Use this inside task input. */
             uri: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description When the temporary upload is removed.
+             */
             expiresAt: string;
-            /** @description Measured audio/video duration in seconds. */
-            durationSeconds?: string;
-            width?: number;
-            height?: number;
         };
         FileCommitEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1625,19 +1502,27 @@ export interface components {
             data: components["schemas"]["FileCommitResponse"];
         };
         LoraImportRequest: {
-            /** @description Hugging Face repo id (owner/repo), a Hugging Face repo or file page, or a direct https link to a .safetensors file. */
+            /**
+             * Format: uri
+             * @description Direct HTTPS URL to a `.safetensors` file.
+             */
             url: string;
-            /** @description Optional Hugging Face access token or Civitai API key, used only for this download and never stored. */
+            /** @description Optional access token. Accepted only when `url` is on huggingface.co; sent as a Bearer header for this download only and never stored. A token with any other host is rejected. */
             token?: string;
         };
         DownloadURLRequest: {
             taskId: string;
-            /** @description Optional output key; empty selects the first output. */
+            /** @description Output key; empty selects the first output. */
             key?: string;
+            /** @description Ask for an attachment (download) response. */
+            download?: boolean;
         };
         DownloadURLResponse: {
             key: string;
-            /** Format: uri */
+            /**
+             * Format: uri
+             * @description Short-lived. Never persist or log it.
+             */
             url: string;
             /** Format: date-time */
             expiresAt: string;
@@ -1651,50 +1536,52 @@ export interface components {
         };
         AssetCreateRequest: {
             /** @enum {string} */
-            source: "task_output" | "upload" | "url";
-            /** @description source=task_output: one of your own successful tasks. */
+            source: "task_output" | "upload";
+            /** @description source=task_output: a task created by this key. */
             taskId?: string;
-            /** @description source=task_output: the output key. Send key or index. */
+            /** @description source=task_output: the output key; required when the task has more than one output. */
             key?: string;
-            /** @description source=task_output: zero-based position in output.assets. Send key or index. */
-            index?: number;
-            /** @description source=upload: a committed upload (fil_… or sparkray://f/fil_…). */
+            /** @description source=upload: a committed upload (`fil_…`). */
             fileId?: string;
-            /** @description source=url: a public http or https address on port 80 or 443, without credentials. */
-            url?: string;
-            /** @description Defaults to "Saved asset". */
             name?: string;
+        };
+        AssetUpdateRequest: {
+            name?: string;
+            favorite?: boolean;
+            /** @description Replaces all tags. */
+            tags?: string[];
         };
         Asset: {
             id: string;
-            /** @description Stable reference. Works only in generation requests made with keys of the same workspace; it is never a downloadable link. */
+            /** @description Stable reference for task input. */
             uri: string;
-            name: string;
             /** @enum {string} */
             kind: "image" | "video" | "audio";
+            /** @enum {string} */
+            source: "task_output" | "upload";
+            /** @description The task or upload the asset was saved from. */
+            sourceId: string;
+            /** @description Short-lived signed URL; empty when signing failed. Persist `uri` instead. */
+            url: string;
+            /** Format: date-time */
+            urlExpiresAt?: string;
+            name: string;
             contentType: string;
             bytes: number;
             width?: number;
             height?: number;
             durationSeconds?: number;
-            /** @enum {string} */
-            source: "task_output" | "upload" | "url";
-            /** @description Your task or upload id; for url, an opaque digest of the address (the address itself is not stored). */
-            sourceId: string;
+            favorite: boolean;
+            tags: string[];
+            /** @description Model that generated the asset; empty for uploads. */
+            model: string;
+            workspaceId?: string;
+            canRename?: boolean;
+            canDelete?: boolean;
             /** Format: date-time */
             createdAt: string;
-            /** Format: date-time */
-            updatedAt: string;
-            /** @description Private preview signed for you for at most 20 minutes; empty when signing fails. Do not store or share it — persist uri instead. */
-            previewUrl: string;
-            /** Format: date-time */
-            previewUrlExpiresAt?: string;
-            /** @description Favorite mark of the library (shared by everyone in a team). */
-            favorite: boolean;
-            /** @description Public name of the model that generated the asset, for example bytedance/seedream-5.0-pro/text-to-image; empty for uploads and links. */
-            model: string;
-            /** @description Display name of that model; empty when the asset was not generated or the name is unknown. */
-            modelName: string;
+            /** @description Present (true) on create when the same source was already saved. */
+            existing?: boolean;
         };
         AssetEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1703,46 +1590,20 @@ export interface components {
             msg?: "success";
             data: components["schemas"]["Asset"];
         };
-        AssetEntity: {
-            id: string;
-            /** @enum {string} */
-            kind: "character";
-            /** @description Unique within the library and kind (case-insensitive). */
-            name: string;
-            note: string;
-            /** @description Empty while the character has no images. */
-            coverAssetId: string;
-            cover: components["schemas"]["Asset"] | null;
-            /** @description The character's images in order. */
-            assets: components["schemas"]["Asset"][];
-            count: number;
-            /** Format: date-time */
-            createdAt: string;
-            /** Format: date-time */
-            updatedAt: string;
-        };
-        AssetEntityEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: components["schemas"]["AssetEntity"];
-        };
-        AssetEntityListEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: {
-                items: components["schemas"]["AssetEntity"][];
-                /** @description Absent on the last page. */
-                nextCursor?: string;
-            };
-        };
         AssetList: {
             items: components["schemas"]["Asset"][];
-            /** @description Absent on the last page. */
-            nextCursor?: string;
+            usage: {
+                count: number;
+                bytes: number;
+            };
+            limits: {
+                maxCount: number;
+                maxBytes: number;
+                maxFileBytes: number;
+                nameMaxChars: number;
+            };
+            /** @description Always null; the list is not paginated. */
+            nextCursor?: null;
         };
         AssetListEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1750,69 +1611,6 @@ export interface components {
             /** @constant */
             msg?: "success";
             data: components["schemas"]["AssetList"];
-        };
-        AssetPlan: {
-            /** @description Lowercase plan key, for example free, plus, pro, studio, max. */
-            id: string;
-            /** @description Plan name, for example Free, Plus, Pro, Studio or Max. */
-            name: string;
-            /** @description Lifetime top-ups in USD that unlock this plan. */
-            minTopupUsd: string;
-            /** @description Total storage in bytes (binary units). 0 means saving is closed on this plan. */
-            maxBytes: number;
-            maxCount: number;
-            maxFileBytes: number;
-        };
-        AssetScope: {
-            /** @description The workspace whose library this is: your personal workspace, or the team. Empty for an account that has no personal workspace yet. */
-            workspaceId: string;
-            personal: boolean;
-            /**
-             * @description Always owner for a personal library. For a team key, the current role of the member who created it.
-             * @enum {string}
-             */
-            role: "owner" | "admin" | "developer" | "billing" | "readonly";
-            /** @description Whether new assets can be saved here (owner, admin and developer). */
-            canWrite: boolean;
-            /** @description Whether the caller can see and raise the owner's allowance: only the owner (personal library, or a team key the owner created). Billing members cannot top up for the owner. */
-            canTopUp: boolean;
-        };
-        AssetQuota: {
-            tier: components["schemas"]["AssetPlan"];
-            usage: {
-                count: number;
-                bytes: number;
-            };
-            limits: {
-                tier: string;
-                maxCount: number;
-                maxBytes: number;
-                maxFileBytes: number;
-                /** @description Platform-wide ceiling; 0 disables it. */
-                globalMaxBytes: number;
-                /** @constant */
-                nameMaxChars: 80;
-            };
-            /** @description True when no new asset fits (including plans where saving is closed). */
-            full: boolean;
-            /** @description The next plan with more storage or items; null on the highest plan. */
-            nextTier: components["schemas"]["AssetPlan"] | null;
-            /** @description How much more to top up, in USD, to reach nextTier. Omitted when scope.canTopUp is false. */
-            topupToNextTierUsd?: string;
-            /** @description The owner's lifetime top-ups in USD as a decimal string, for example "25" or "12.50". Omitted when scope.canTopUp is false. */
-            lifetimeTopupUsd?: string;
-            tiers: components["schemas"]["AssetPlan"][];
-            /** @description New assets allowed per owner allowance per UTC day. */
-            dailyCreateLimit: number;
-            createdToday: number;
-            scope: components["schemas"]["AssetScope"];
-        };
-        AssetQuotaEnvelope: components["schemas"]["EnvelopeBase"] & {
-            /** @constant */
-            code?: 200;
-            /** @constant */
-            msg?: "success";
-            data: components["schemas"]["AssetQuota"];
         };
         AssetDeletedEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
@@ -1825,56 +1623,15 @@ export interface components {
                 deleted: true;
             };
         };
-        /** @description Decimal USD amount encoded as a string to avoid binary floating-point loss. */
-        USDString: string;
-        OpenAIErrorBody: {
-            error: {
-                message: string;
-                /** @enum {string} */
-                type: "invalid_request_error" | "authentication_error" | "permission_error" | "insufficient_quota" | "rate_limit_error" | "server_error";
-                /** @description The request field the error is about, as a dot path (for example `temperature`, `messages.1.content.0`, `stream_options.include_usage`). `null` when the error is not about a single field. */
-                param?: string | null;
-                /** @description Stable machine-readable reason, for example `invalid_request`, `unsupported_parameter` (the model does not accept this field, value or message part), `content_rejected` (the model's content policy refused the request; HTTP 400, and retrying the same input will be refused again), `model_not_found`, `invalid_api_key`, `insufficient_balance`, `model_not_allowed`, `model_unavailable`, `rate_limit_exceeded`, `upstream_failed`. */
-                code: string;
-            };
+        /** @description Request body in the protocol's own format; `model` is a SparkRay model ID. */
+        CompatibleRequest: {
+            model: string;
+        } & {
+            [key: string]: unknown;
         };
-        AnthropicErrorBody: {
-            /** @constant */
-            type: "error";
-            error: {
-                /** @enum {string} */
-                type: "invalid_request_error" | "authentication_error" | "billing_error" | "permission_error" | "not_found_error" | "request_too_large" | "rate_limit_error" | "api_error" | "overloaded_error";
-                message: string;
-                /** @description SparkRay extension: the same stable reason as `error.code` in the OpenAI shape (for example `content_rejected`, `unsupported_parameter`, `invalid_request`). Official Anthropic SDKs ignore it; read it from the raw error body to tell a content-policy refusal from a bad parameter. */
-                code?: string;
-            };
-        };
-        OpenAIModelList: {
-            /** @constant */
-            object: "list";
-            data: {
-                /** @description SparkRay model identifier; may contain slashes. */
-                id: string;
-                /** @constant */
-                object: "model";
-                /** @description Unix seconds of the last catalog update. */
-                created: number;
-                /** @description Model publisher. */
-                owned_by: string;
-                /**
-                 * @description SparkRay extension. Output modality.
-                 * @enum {string}
-                 */
-                modality?: "text" | "image" | "video" | "audio";
-                /** @description SparkRay extension. The task this identifier runs, for example `chat` or `text-to-video`. Only `chat` models work on the chat, Responses, Messages and Gemini operations. */
-                task?: string;
-                /** @description SparkRay extension */
-                context_length?: number;
-                /** @description SparkRay extension */
-                max_output_tokens?: number;
-                /** @description SparkRay extension, chat models only. Request fields this model accepts (the top-level fields of its input schema). `stream`, `stream_options`, `user`, `metadata` and `store` are handled by the compatible layer for every model and are not listed. Any other field returns `400` with `code: unsupported_parameter`. */
-                supported_parameters?: string[];
-            }[];
+        /** @description Response body in the protocol's own format. */
+        CompatibleResponse: {
+            [key: string]: unknown;
         };
         ChatCompletionRequest: {
             model: string;
@@ -1883,36 +1640,21 @@ export interface components {
                 content?: (string | null) | {
                     [key: string]: unknown;
                 }[];
-                tool_call_id?: string;
-                tool_calls?: {
-                    [key: string]: unknown;
-                }[];
-                /** @description Optional assistant reasoning text; availability and message roles follow the selected model input schema. */
-                reasoning_content?: string;
             } & {
                 [key: string]: unknown;
             })[];
             /** @default false */
             stream: boolean;
             max_tokens?: number;
-            /** @description Alias of `max_tokens`. */
             max_completion_tokens?: number;
             temperature?: number;
             top_p?: number;
-            /** @description Sample only from the k most likely next tokens; only on models that declare it. */
-            top_k?: number;
-            /** @description Best-effort repeatable sampling; only on models that declare it. */
-            seed?: number;
-            /** @description Up to 4 stop sequences (some models accept only one); only on models that declare it. */
-            stop?: string | string[];
             tools?: {
                 [key: string]: unknown;
             }[];
             tool_choice?: string | {
                 [key: string]: unknown;
             };
-            /** @description Set false to allow at most one tool call per turn; only on models that declare it. */
-            parallel_tool_calls?: boolean;
             response_format?: {
                 [key: string]: unknown;
             };
@@ -1925,158 +1667,76 @@ export interface components {
             object: "chat.completion";
             created: number;
             model: string;
-            choices: {
-                index: number;
-                message: {
+            choices: ({
+                index?: number;
+                message?: {
                     role?: string;
                     content?: string | null;
-                    refusal?: string;
-                    /** @description Optional reasoning text returned by models that expose it. Streaming chunks use the same field in delta. */
-                    reasoning_content?: string;
                     tool_calls?: {
                         [key: string]: unknown;
                     }[];
+                } & {
+                    [key: string]: unknown;
                 };
-                finish_reason: string;
-                logprobs?: null;
-            }[];
+                finish_reason?: string | null;
+            } & {
+                [key: string]: unknown;
+            })[];
             usage?: {
                 prompt_tokens?: number;
                 completion_tokens?: number;
                 total_tokens?: number;
-                prompt_tokens_details?: {
-                    cached_tokens?: number;
-                    cache_creation_input_tokens?: number;
-                    cache_read_input_tokens?: number;
-                };
-                completion_tokens_details?: {
-                    /** @description Included in completion_tokens; do not add it again when calculating usage. */
-                    reasoning_tokens?: number;
-                };
+            } & {
+                [key: string]: unknown;
             };
+        } & {
+            [key: string]: unknown;
         };
         ResponsesRequest: {
             model: string;
-            input: string | Record<string, never>[];
+            input: string | {
+                [key: string]: unknown;
+            }[];
             instructions?: string;
             max_output_tokens?: number;
-            temperature?: number;
-            top_p?: number;
-            tools?: Record<string, never>[];
-            tool_choice?: string | Record<string, never>;
-            text?: Record<string, never>;
-            reasoning?: {
-                effort?: string;
-            };
             /** @default false */
             stream: boolean;
+        } & {
+            [key: string]: unknown;
         };
         ResponseObject: {
             id: string;
             /** @constant */
             object: "response";
-            created_at: number;
-            /** @enum {string} */
-            status: "completed" | "incomplete" | "in_progress";
+            created_at?: number;
+            status?: string;
             model: string;
             output: {
-                id: string;
-                /** @enum {string} */
-                type: "message" | "function_call";
-                status: string;
-                role?: string;
-                content?: {
-                    /** @constant */
-                    type?: "output_text";
-                    text?: string;
-                    annotations?: Record<string, never>[];
-                }[];
-                call_id?: string;
-                name?: string;
-                arguments?: string;
+                [key: string]: unknown;
             }[];
-            error?: null;
-            incomplete_details?: {
-                reason?: string;
-            } | null;
             usage?: {
-                input_tokens?: number;
-                output_tokens?: number;
-                total_tokens?: number;
+                [key: string]: unknown;
             };
-        };
-        /** @description Google Gemini `generateContent` request. Which generation parameters a model accepts comes from that model's `inputSchema` in `/v1/models` and the catalog. Sampling parameters the model does not declare (temperature, topP, topK, penalties) are ignored and listed in the `X-SparkRay-Ignored-Params` response header; any other unsupported parameter returns 400. */
-        GeminiGenerateContentRequest: {
-            contents: {
-                /** @enum {string} */
-                role?: "user" | "model";
-                parts?: Record<string, never>[];
-            }[];
-            systemInstruction?: Record<string, never>;
-            tools?: Record<string, never>[];
-            toolConfig?: Record<string, never>;
-            generationConfig?: {
-                temperature?: number;
-                topP?: number;
-                maxOutputTokens?: number;
-                stopSequences?: string[];
-                responseMimeType?: string;
-                responseSchema?: Record<string, never>;
-                thinkingConfig?: Record<string, never>;
-            };
-        };
-        GeminiGenerateContentResponse: {
-            candidates?: {
-                index?: number;
-                content?: {
-                    role?: string;
-                    parts?: Record<string, never>[];
-                };
-                finishReason?: string;
-            }[];
-            usageMetadata?: {
-                promptTokenCount?: number;
-                candidatesTokenCount?: number;
-                totalTokenCount?: number;
-                cachedContentTokenCount?: number;
-                thoughtsTokenCount?: number;
-            };
-            /** @description The SparkRay model identifier. */
-            modelVersion?: string;
-            responseId?: string;
-        };
-        GeminiErrorBody: {
-            error: {
-                code: number;
-                message: string;
-                status: string;
-                /** @description One `google.rpc.ErrorInfo` whose `reason` is the upper-case form of the OpenAI-shape `error.code` (for example `CONTENT_REJECTED`, `UNSUPPORTED_PARAMETER`, `INVALID_REQUEST`) and whose `domain` is `api.sparkray.ai`. `status` alone cannot tell a content-policy refusal from a bad parameter: both are `INVALID_ARGUMENT`. */
-                details?: {
-                    /** @constant */
-                    "@type": "type.googleapis.com/google.rpc.ErrorInfo";
-                    reason: string;
-                    domain: string;
-                }[];
-            };
+        } & {
+            [key: string]: unknown;
         };
         AnthropicMessageRequest: {
             model: string;
-            system?: string | Record<string, never>[];
+            system?: string | {
+                [key: string]: unknown;
+            }[];
             messages: {
                 /** @enum {string} */
                 role: "user" | "assistant";
-                content: string | Record<string, never>[];
+                content: string | {
+                    [key: string]: unknown;
+                }[];
             }[];
             max_tokens: number;
-            temperature?: number;
-            top_p?: number;
-            top_k?: number;
-            stop_sequences?: string[];
-            tools?: Record<string, never>[];
-            /** @description `disable_parallel_tool_use: true` is translated to `parallel_tool_calls: false`. */
-            tool_choice?: Record<string, never>;
             /** @default false */
             stream: boolean;
+        } & {
+            [key: string]: unknown;
         };
         AnthropicMessage: {
             id: string;
@@ -2086,46 +1746,39 @@ export interface components {
             role: "assistant";
             model: string;
             content: {
-                /** @enum {string} */
-                type: "text" | "tool_use";
-                text?: string;
-                id?: string;
-                name?: string;
-                input?: Record<string, never>;
+                [key: string]: unknown;
             }[];
-            /** @enum {string} */
-            stop_reason: "end_turn" | "max_tokens" | "tool_use";
-            stop_sequence?: null;
-            usage: {
-                input_tokens?: number;
-                output_tokens?: number;
+            stop_reason?: string | null;
+            usage?: {
+                [key: string]: unknown;
             };
+        } & {
+            [key: string]: unknown;
         };
+        /** @description `model` plus either an `input` object (the model input) or the model parameters at the top level (then the whole body is the model input). */
         VideoCreateRequest: {
-            /** @description Video endpoint identifier from `/v1/models`. */
             model: string;
-            prompt: string;
-            /** @description Reference image URL; mapped to the model's `image_url` / `image_urls`. */
-            input_reference?: string;
-            /** @description Clip length in seconds; mapped to `duration_seconds`. */
-            seconds?: string | number;
-            /** @description WIDTHxHEIGHT, mapped to `resolution` / `aspect_ratio` (or `width` / `height`). */
-            size?: string;
+            prompt?: string;
+            input?: {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
         };
         Video: {
-            /** @description Task identifier; also accepted by `/api/v1/jobs/recordInfo`. */
+            /** @description Task ID; also accepted by `GET /v1/tasks/{taskId}`. */
             id: string;
             /** @constant */
             object: "video";
             model: string;
-            /** @enum {string} */
-            status: "queued" | "in_progress" | "completed" | "failed";
-            /** @description 100 when completed */
-            progress: number;
+            /**
+             * @description The task state, unchanged.
+             * @enum {string}
+             */
+            status: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
+            /** @description Unix seconds. */
             created_at: number;
-            completed_at?: number;
-            seconds?: string;
-            size?: string;
+            output?: components["schemas"]["TaskOutput"];
             error?: {
                 code: string;
                 message: string;
@@ -2133,7 +1786,7 @@ export interface components {
         };
     };
     responses: {
-        /** @description Invalid JSON, query, callback URL, model input, or media declaration. Invalid callBackUrl values return code 400 and msg "Invalid callback URL" with request_id. Submitted hosts, IP addresses, and DNS diagnostics are not echoed. */
+        /** @description Envelope `code` 400 (bad request; `data.reason` may be `INVALID_FILTER`, `ASSET_UNAVAILABLE` or `QUOTE_REQUIRED`) or 40004 (unsupported parameter). */
         BadRequest: {
             headers: {
                 [name: string]: unknown;
@@ -2142,7 +1795,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Missing, malformed, expired, revoked, or otherwise invalid API key. */
+        /** @description Missing, malformed, unknown, revoked or expired API key, or inactive account (`code` 401). */
         Unauthorized: {
             headers: {
                 [name: string]: unknown;
@@ -2151,7 +1804,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Insufficient balance (`40201`) or a spend cap was reached (`40202`). */
+        /** @description `code` 40201 insufficient balance, or 40202 spend cap exceeded (key or workspace; daily, monthly or total). Do not retry. */
         PaymentRequired: {
             headers: {
                 [name: string]: unknown;
@@ -2160,7 +1813,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Account, model, API-key, IP, or region authorization failed. */
+        /** @description `code` 403 (this key lacks the capability for the route), 40301 (model not allowed for this key) or 40302 (client IP not allowed for this key). Do not suggest topping up. */
         Forbidden: {
             headers: {
                 [name: string]: unknown;
@@ -2169,7 +1822,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Resource does not exist or is not visible to this account and API key. These cases are intentionally indistinguishable. */
+        /** @description Not found, including a task created by another key (`code` 404). */
         NotFound: {
             headers: {
                 [name: string]: unknown;
@@ -2178,7 +1831,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Idempotency or media-transfer state conflicts with this request. */
+        /** @description `code` 409 (`data.reason` `RETRY_UNAVAILABLE`, `RETRY_IN_BATCH`, `LIBRARY_FULL`, `CONFLICT`, or an idempotency key reused for a different request) or 40901 (price changed: the reservation would exceed `expectedCost`). Do not retry automatically. */
         Conflict: {
             headers: {
                 [name: string]: unknown;
@@ -2187,7 +1840,16 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Request body exceeds the server's accepted size limit. */
+        /** @description The output or file is no longer available (`code` 410, `data.reason` `ASSET_UNAVAILABLE`). */
+        Gone: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorEnvelope"];
+            };
+        };
+        /** @description Upload or file too large (`code` 413). */
         PayloadTooLarge: {
             headers: {
                 [name: string]: unknown;
@@ -2196,19 +1858,16 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Account-level request limit exceeded. */
+        /** @description `code` 429 (rate limit) or 42901 (too many active tasks; it clears only when a running task finishes, so surface it instead of retrying). `Retry-After` is not guaranteed. */
         RateLimited: {
             headers: {
-                "X-RateLimit-Limit": components["headers"]["RateLimitLimit"];
-                "X-RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
-                "Retry-After": components["headers"]["RetryAfter"];
                 [name: string]: unknown;
             };
             content: {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Internal failure. Details are not exposed; report `request_id` to support. */
+        /** @description Internal failure (`code` 500). Report `request_id`. */
         ServerError: {
             headers: {
                 [name: string]: unknown;
@@ -2217,17 +1876,25 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description HTTP 503 carries one of three business codes. `50301`: no usable deployment or effective customer price exists for the selected model. `503`: a dependency is temporarily unavailable; retry after the `Retry-After` header when it is present. `50302`: a synchronous generation failed upstream and the charge was refunded. Nothing was charged, but send the retry with a **new** `Idempotency-Key`: reusing the original one replays the recorded failure instead of generating again. */
-        Unavailable: {
+        /** @description A dependency failed (HTTP 502; the envelope `code` is usually 503). Retry later. */
+        BadGateway: {
             headers: {
-                "Retry-After": components["headers"]["RetryAfter"];
                 [name: string]: unknown;
             };
             content: {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description Error in the OpenAI `{error:{message,type,param,code}}` shape. The HTTP status is the same one `/api/v1` would return. A content-policy refusal is HTTP 400 with `code: content_rejected`, so it can be told apart from a parameter error (`invalid_request` / `unsupported_parameter`, with `param` set when the error is about one field). */
+        /** @description Temporarily unavailable (`code` 503), for example pricing or task history. Retry later. */
+        Unavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorEnvelope"];
+            };
+        };
+        /** @description `/v1` error object with the real HTTP status. See `OpenAIErrorBody` for the `type` / `code` values. */
         OpenAIError: {
             headers: {
                 [name: string]: unknown;
@@ -2236,52 +1903,210 @@ export interface components {
                 "application/json": components["schemas"]["OpenAIErrorBody"];
             };
         };
-        /** @description Error in the Anthropic `{type:"error",error:{type,message}}` shape. */
+        /** @description Errors produced by SparkRay use the `/v1` error object; errors from the model service may arrive in the Anthropic `{type:"error",error:{type,message}}` shape. */
         AnthropicError: {
             headers: {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["AnthropicErrorBody"];
-            };
-        };
-        /** @description Error in the Google `{error:{code,message,status}}` shape. `status` is the google.rpc code name (for example `INVALID_ARGUMENT`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`). */
-        GeminiError: {
-            headers: {
-                [name: string]: unknown;
-            };
-            content: {
-                "application/json": components["schemas"]["GeminiErrorBody"];
+                "application/json": components["schemas"]["OpenAIErrorBody"] | components["schemas"]["AnthropicErrorBody"];
             };
         };
     };
     parameters: {
-        /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+        /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
         IdempotencyKey: string;
-        /**
-         * @description Retention for this one task, in whole seconds. It applies to both the generated outputs and the stored request text. The effective value is always `min(header, account setting, platform maximum)`: a request can only shorten retention, never extend it.
-         *     `0` is valid and means the outputs are removed as soon as the task reaches a terminal state. Values that cannot be applied never fail the request: a negative number is clamped to `0`, a value above the ceiling is clamped to the ceiling, and a value that is not a decimal integer is ignored so the account setting applies. The effective result is always reported back in `retention` on the task record.
-         *     Accepted by `createTask` and `stream`. `retry` inherits the source task's effective value and ignores this header, so one task family never ends up with two different expiry times. `quote` does not accept it because it does not create a task.
-         */
-        SparkRayRetention: string;
+        TaskIdPath: string;
+        /** @description Task ID. */
+        VideoIdPath: string;
+        /** @description Model ID; contains `/` and is sent as path segments. */
+        ModelPath: string;
+        /** @description Content locale, for example `en` (default). An unsupported value answers 400. */
+        CatalogLocale: string;
+        /** @description Page size. Values above 100 are capped at 100; invalid values use the default. */
+        TaskListLimitUnified: number;
+        /** @description Page size. Values above 100 are capped at 100; invalid values use the default. */
+        TaskListLimitJobs: number;
+        /** @description Opaque cursor from the previous page; do not construct it yourself. */
+        TaskListCursor: string;
+        /** @description Task states, repeated or comma-separated (at most 20 values). */
+        TaskListState: ("queued" | "running" | "succeeded" | "failed" | "canceled" | "expired")[];
+        /** @description Model IDs, repeated or comma-separated (at most 100 values). */
+        TaskListModel: string[];
+        /** @description Inclusive lower bound on creation time, RFC 3339 or a UTC date `YYYY-MM-DD`. */
+        TaskListFrom: string;
+        /** @description Exclusive upper bound on creation time, RFC 3339; a UTC date `YYYY-MM-DD` includes that whole day. */
+        TaskListTo: string;
+        /** @description Exact task ID. */
+        TaskListId: string;
+        /** @description Exact task ID or request ID. Ignored when `id` is set. */
+        TaskListQuery: string;
+        WebhookEventHeader: "task.succeeded" | "task.failed" | "webhook.test";
+        /** @description Delivery ID (`whd_…`). Deduplicate on it. */
+        WebhookDeliveryHeader: string;
+        /** @description Unix seconds used in the signature. */
+        WebhookTimestampHeader: string;
+        /** @description `v1=` followed by hex(HMAC-SHA256(secret, timestamp + "." + raw body)). */
+        WebhookSignatureHeader: string;
+        /** @description Present during a secret rotation; same format, made with the previous secret. */
+        WebhookPreviousSignatureHeader: string;
+        WebhookUserAgentHeader: "SparkRay-Webhooks/1.0";
     };
     requestBodies: never;
     headers: {
-        /** @description The SparkRay task (`job_…`) that ran this synchronous text request — the same `taskId` that `GET /api/v1/jobs` and `recordInfo` return, so a call can be matched to its charge. Set as soon as the request is accepted, including on error responses returned after acceptance (the task shows the refund). Absent when the request was rejected before a task was created (for example a validation error), and on a streamed response whose headers were already flushed by a keep-alive before acceptance. */
+        /** @description The task this request created or read (`sr_…`). Absent when the request was rejected before a task existed. */
         SparkRayTaskId: string;
-        /** @description Present, with the value `1`, only on a non-streaming text response that was still running after about 30 seconds. The `200` status was sent early to keep the connection open, the body starts with whitespace (newlines sent every 15 seconds), and then comes the JSON answer — or, if the request failed after that point, the protocol's own error object with the code and message it would otherwise have had. Absent on responses that finished sooner, which are unchanged. */
-        SparkRayKeepalive: "1";
-        /** @description Capacity of the active account-level rate-limit window. */
-        RateLimitLimit: number;
-        /** @description Remaining requests in the active window. */
-        RateLimitRemaining: number;
-        /** @description Seconds to wait before retrying. */
-        RetryAfter: number;
+        /** @description Public model ID of the task. */
+        SparkRayModel: string;
     };
     pathItems: never;
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    listUnifiedTasks: {
+        parameters: {
+            query?: {
+                /** @description Page size. Values above 100 are capped at 100; invalid values use the default. */
+                limit?: components["parameters"]["TaskListLimitUnified"];
+                /** @description Opaque cursor from the previous page; do not construct it yourself. */
+                cursor?: components["parameters"]["TaskListCursor"];
+                /** @description Task states, repeated or comma-separated (at most 20 values). */
+                state?: components["parameters"]["TaskListState"];
+                /** @description Model IDs, repeated or comma-separated (at most 100 values). */
+                model?: components["parameters"]["TaskListModel"];
+                /** @description Inclusive lower bound on creation time, RFC 3339 or a UTC date `YYYY-MM-DD`. */
+                from?: components["parameters"]["TaskListFrom"];
+                /** @description Exclusive upper bound on creation time, RFC 3339; a UTC date `YYYY-MM-DD` includes that whole day. */
+                to?: components["parameters"]["TaskListTo"];
+                /** @description Exact task ID. */
+                id?: components["parameters"]["TaskListId"];
+                /** @description Exact task ID or request ID. Ignored when `id` is set. */
+                q?: components["parameters"]["TaskListQuery"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of task records. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnifiedTaskList"];
+                };
+            };
+            /** @description Invalid time range, filter or cursor (envelope dialect, `data.reason` `INVALID_FILTER`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            401: components["responses"]["OpenAIError"];
+            402: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
+        };
+    };
+    createUnifiedTask: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description Task accepted (or the original task, for a same-key replay). */
+            202: {
+                headers: {
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnifiedTaskAccepted"];
+                };
+            };
+            400: components["responses"]["OpenAIError"];
+            401: components["responses"]["OpenAIError"];
+            402: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            409: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            500: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
+        };
+    };
+    getUnifiedTask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                taskId: components["parameters"]["TaskIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current task record. */
+            200: {
+                headers: {
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskRecord"];
+                };
+            };
+            401: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            404: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+        };
+    };
+    purgeTaskContent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                taskId: components["parameters"]["TaskIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Content removed, or already removed earlier. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskPurgeResponse"];
+                };
+            };
+            401: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            404: components["responses"]["OpenAIError"];
+            409: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
+        };
+    };
     quoteTask: {
         parameters: {
             query?: never;
@@ -2291,14 +2116,13 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CreateTaskRequest"];
+                "application/json": components["schemas"]["TaskQuoteRequest"];
             };
         };
         responses: {
-            /** @description Customer price and maximum charge; no funds were reserved. */
+            /** @description Estimate for this input; nothing was reserved. */
             200: {
                 headers: {
-                    "Cache-Control"?: "no-store";
                     [name: string]: unknown;
                 };
                 content: {
@@ -2307,46 +2131,17 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            402: components["responses"]["PaymentRequired"];
             403: components["responses"]["Forbidden"];
-            409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["Unavailable"];
         };
     };
     createTask: {
         parameters: {
-            query?: {
-                /**
-                 * @description Seconds to hold the connection open waiting for the task to reach a
-                 *     terminal state, so you do not have to write a polling loop for the
-                 *     first call. Values above 60 are clamped to 60; anything that is not a
-                 *     positive integer is ignored rather than rejected, because a typo in an
-                 *     optimisation parameter should not fail a generation that would
-                 *     otherwise succeed.
-                 *
-                 *     Reaching a terminal state within the budget returns `200` with the
-                 *     same task record `recordInfo` returns. Running out of budget returns
-                 *     the ordinary `202` — identical to omitting `wait` — and you poll from
-                 *     there. Disconnecting stops the wait and nothing else: the task keeps
-                 *     running and is billed as usual.
-                 *
-                 *     The ceiling stays well under the 100-second edge timeout on purpose.
-                 *     Past that line the connection is cut by the CDN rather than by us, and
-                 *     the caller gets a `524` carrying neither the task ID nor any resumable
-                 *     state — while the task exists and the funds are already held.
-                 */
-                wait?: number;
-            };
+            query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
-                /**
-                 * @description Retention for this one task, in whole seconds. It applies to both the generated outputs and the stored request text. The effective value is always `min(header, account setting, platform maximum)`: a request can only shorten retention, never extend it.
-                 *     `0` is valid and means the outputs are removed as soon as the task reaches a terminal state. Values that cannot be applied never fail the request: a negative number is clamped to `0`, a value above the ceiling is clamped to the ceiling, and a value that is not a decimal integer is ignored so the account setting applies. The effective result is always reported back in `retention` on the task record.
-                 *     Accepted by `createTask` and `stream`. `retry` inherits the source task's effective value and ignores this header, so one task family never ends up with two different expiry times. `quote` does not accept it because it does not create a task.
-                 */
-                "X-SparkRay-Retention"?: components["parameters"]["SparkRayRetention"];
             };
             path?: never;
             cookie?: never;
@@ -2357,27 +2152,22 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Returned only when `wait` was supplied and the task reached a terminal state inside that budget. The body is the task record, identical in shape to `recordInfo`. A terminal state is not necessarily a success - check `data.state`. */
+            /** @description Task accepted. */
             200: {
                 headers: {
-                    /** @description Task records contain caller-specific state and must not be cached. */
-                    "Cache-Control"?: "no-store";
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TaskRecordEnvelope"];
+                    "application/json": components["schemas"]["CreateTaskEnvelope"];
                 };
             };
-            /** @description A newly accepted task is returned in `queued` state. A same-key idempotent replay returns the original task in its current state and does not create another hold. The hold is not a charge. */
+            /** @description Task exists and is being verified (`pendingVerification: true`). Not a failure. */
             202: {
                 headers: {
-                    /** @description Relative URL of the task status resource. */
-                    Location?: string;
-                    "Retry-After": components["headers"]["RetryAfter"];
-                    /** @description Task submissions contain caller-specific state and must not be cached. */
-                    "Cache-Control"?: "no-store";
-                    "X-RateLimit-Limit": components["headers"]["RateLimitLimit"];
-                    "X-RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -2389,7 +2179,6 @@ export interface operations {
             402: components["responses"]["PaymentRequired"];
             403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
-            413: components["responses"]["PayloadTooLarge"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["ServerError"];
             503: components["responses"]["Unavailable"];
@@ -2406,11 +2195,11 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Current task record. Terminal and non-terminal states share this shape. */
+            /** @description Current task record. */
             200: {
                 headers: {
-                    /** @description Task state is caller-specific and changes asynchronously. */
-                    "Cache-Control"?: "no-store";
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -2420,97 +2209,49 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description Task does not exist or belongs to another account or API key; these cases are indistinguishable. */
-            404: {
-                headers: {
-                    "Cache-Control"?: "no-store";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
-        };
-    };
-    streamTask: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
-                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
-                /**
-                 * @description Retention for this one task, in whole seconds. It applies to both the generated outputs and the stored request text. The effective value is always `min(header, account setting, platform maximum)`: a request can only shorten retention, never extend it.
-                 *     `0` is valid and means the outputs are removed as soon as the task reaches a terminal state. Values that cannot be applied never fail the request: a negative number is clamped to `0`, a value above the ceiling is clamped to the ceiling, and a value that is not a decimal integer is ignored so the account setting applies. The effective result is always reported back in `retention` on the task record.
-                 *     Accepted by `createTask` and `stream`. `retry` inherits the source task's effective value and ignores this header, so one task family never ends up with two different expiry times. `quote` does not accept it because it does not create a task.
-                 */
-                "X-SparkRay-Retention"?: components["parameters"]["SparkRayRetention"];
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateTaskRequest"];
-            };
-        };
-        responses: {
-            /** @description Server-Sent Events stream of the model answer. */
-            200: {
-                headers: {
-                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/event-stream": string;
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            402: components["responses"]["PaymentRequired"];
-            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
-            503: components["responses"]["Unavailable"];
         };
     };
-    retryTask: {
+    listTasks: {
         parameters: {
-            query?: never;
-            header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
-                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            query?: {
+                /** @description Page size. Values above 100 are capped at 100; invalid values use the default. */
+                limit?: components["parameters"]["TaskListLimitJobs"];
+                /** @description Opaque cursor from the previous page; do not construct it yourself. */
+                cursor?: components["parameters"]["TaskListCursor"];
+                /** @description Task states, repeated or comma-separated (at most 20 values). */
+                state?: components["parameters"]["TaskListState"];
+                /** @description Model IDs, repeated or comma-separated (at most 100 values). */
+                model?: components["parameters"]["TaskListModel"];
+                /** @description Inclusive lower bound on creation time, RFC 3339 or a UTC date `YYYY-MM-DD`. */
+                from?: components["parameters"]["TaskListFrom"];
+                /** @description Exclusive upper bound on creation time, RFC 3339; a UTC date `YYYY-MM-DD` includes that whole day. */
+                to?: components["parameters"]["TaskListTo"];
+                /** @description Exact task ID. */
+                id?: components["parameters"]["TaskListId"];
+                /** @description Exact task ID or request ID. Ignored when `id` is set. */
+                q?: components["parameters"]["TaskListQuery"];
             };
+            header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["TaskActionRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
-            /** @description A newly created retry task is returned in `queued` state. An idempotent replay returns that retry task in its current state. */
+            /** @description One page of task records. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["RetryTaskEnvelope"];
+                    "application/json": components["schemas"]["APIKeyTaskListEnvelope"];
                 };
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            402: components["responses"]["PaymentRequired"];
             403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            413: components["responses"]["PayloadTooLarge"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
             503: components["responses"]["Unavailable"];
         };
     };
@@ -2527,10 +2268,9 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Content destroyed, or already destroyed by an earlier call. */
+            /** @description Content removed, or already removed earlier. */
             200: {
                 headers: {
-                    "Cache-Control"?: "no-store";
                     [name: string]: unknown;
                 };
                 content: {
@@ -2541,174 +2281,81 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
+            503: components["responses"]["Unavailable"];
         };
     };
-    listModels: {
-        parameters: {
-            query?: {
-                modality?: "image" | "video" | "audio" | "text";
-                /** @description Exact model creator/author identifier, such as the research lab that built the model. */
-                provider?: string;
-                /** @description Exact supported task, for example `text-to-image`. Image editing accepts either spelling: `edit` (the published call suffix) and `image-to-image` (the value returned in `tasks`) select the same endpoints. */
-                task?: string;
-                search?: string;
-                /** @description Include each model's input JSON Schema when `true` or `1`. */
-                includeSchema?: boolean | (0 | 1);
-                /** @description Include validated example inputs when `true` or `1`. */
-                includeExamples?: boolean | (0 | 1);
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Model list. */
-            200: {
-                headers: {
-                    "Cache-Control"?: "private, max-age=60";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelListEnvelope"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
-        };
-    };
-    getModel: {
+    retryTask: {
         parameters: {
             query?: never;
-            header?: never;
-            path: {
-                model: string;
+            header?: {
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
+            path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetryTaskRequest"];
+            };
+        };
         responses: {
-            /** @description Complete model record. */
+            /** @description The new task. */
             200: {
                 headers: {
-                    "Cache-Control"?: "private, max-age=60";
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ModelEnvelope"];
+                    "application/json": components["schemas"]["RetryTaskEnvelope"];
                 };
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            402: components["responses"]["PaymentRequired"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
-        };
-    };
-    listPublicCatalog: {
-        parameters: {
-            query?: {
-                /** @description Content language. Defaults to `en` when omitted. An unsupported value is rejected with 400 rather than silently falling back. */
-                locale?: "en" | "ja" | "ko" | "de" | "fr" | "es" | "pt-BR" | "ru" | "it" | "pl";
-                /** @description When `1` or `true`, return only models whose copy is published in that exact locale, with no fallback. Sitemap generation needs this; integrations normally do not. */
-                strict?: boolean | (0 | 1);
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Published catalogue for one locale. */
-            200: {
-                headers: {
-                    "Cache-Control"?: "public, max-age=60, s-maxage=300, stale-while-revalidate=86400";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PublicCatalogEnvelope"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
-        };
-    };
-    listTasks: {
-        parameters: {
-            query?: {
-                /** @description Inclusive UTC date in YYYY-MM-DD format. */
-                from?: string;
-                /** @description Exclusive UTC date in YYYY-MM-DD format. */
-                to?: string;
-                state?: "queued" | "running" | "succeeded" | "failed" | "canceled" | "expired";
-                /** @description Exact catalog model identifier or a declared alias. */
-                model?: string;
-                limit?: number;
-                /** @description Opaque nextCursor from the previous page; do not construct it yourself. */
-                cursor?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Current-key task summaries without prompt or result payloads. */
-            200: {
-                headers: {
-                    "Cache-Control"?: "no-store";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["APIKeyTaskListEnvelope"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["ServerError"];
             503: components["responses"]["Unavailable"];
         };
     };
-    getUsage: {
+    streamTask: {
         parameters: {
-            query?: {
-                /** @description Inclusive UTC date in YYYY-MM-DD format. */
-                from?: string;
-                /** @description Exclusive UTC date in YYYY-MM-DD format. */
-                to?: string;
+            query?: never;
+            header?: {
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
-            header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StreamTaskRequest"];
+            };
+        };
         responses: {
-            /** @description Current-key usage with exact USD decimal strings and sparse daily/model buckets. */
+            /** @description Server-Sent Events stream of the model answer. */
             200: {
                 headers: {
-                    "Cache-Control"?: "no-store";
-                    "X-RateLimit-Limit": components["headers"]["RateLimitLimit"];
-                    "X-RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["APIKeyUsageEnvelope"];
+                    "text/event-stream": string;
                 };
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            402: components["responses"]["PaymentRequired"];
             403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["ServerError"];
+            502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
         };
     };
@@ -2721,7 +2368,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Net available, held, and total balances plus funding sources in USD decimal strings. Unused credit is separate from wallet funds; model-scoped grants may not pay for every request. */
+            /** @description Balance in USD decimal strings. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2734,6 +2381,145 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["ServerError"];
+        };
+    };
+    getUsage: {
+        parameters: {
+            query?: {
+                /** @description First UTC day, inclusive. */
+                from?: string;
+                /** @description Last UTC day, inclusive. */
+                to?: string;
+                /** @description Model IDs, repeated or comma-separated (at most 100 values). */
+                model?: components["parameters"]["TaskListModel"];
+                /** @description Task states, repeated or comma-separated (at most 20 values). */
+                state?: components["parameters"]["TaskListState"];
+                /** @description Only tasks with this origin (the values reported in `origins[].origin`). */
+                origin?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Usage totals and sparse buckets. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIKeyUsageEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Model list. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelListEnvelope"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            429: components["responses"]["RateLimited"];
+            502: components["responses"]["BadGateway"];
+        };
+    };
+    getModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Model ID; contains `/` and is sent as path segments. */
+                model: components["parameters"]["ModelPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Model detail. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelEnvelope"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            502: components["responses"]["BadGateway"];
+        };
+    };
+    listPublicCatalog: {
+        parameters: {
+            query?: {
+                /** @description Content locale, for example `en` (default). An unsupported value answers 400. */
+                locale?: components["parameters"]["CatalogLocale"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Published catalog. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicCatalogEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            502: components["responses"]["BadGateway"];
+        };
+    };
+    getPublicCatalogModel: {
+        parameters: {
+            query?: {
+                /** @description Content locale, for example `en` (default). An unsupported value answers 400. */
+                locale?: components["parameters"]["CatalogLocale"];
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Published model detail. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicCatalogItemEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            502: components["responses"]["BadGateway"];
         };
     };
     createUploadUrl: {
@@ -2764,6 +2550,7 @@ export interface operations {
             413: components["responses"]["PayloadTooLarge"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["ServerError"];
+            503: components["responses"]["Unavailable"];
         };
     };
     commitUploadedFile: {
@@ -2777,7 +2564,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Ready tenant-scoped file reference. */
+            /** @description Ready file reference. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2786,13 +2573,12 @@ export interface operations {
                     "application/json": components["schemas"]["FileCommitEnvelope"];
                 };
             };
-            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
+            503: components["responses"]["Unavailable"];
         };
     };
     importLoraFile: {
@@ -2808,7 +2594,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Ready tenant-scoped file reference. */
+            /** @description Ready file reference. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2821,7 +2607,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
+            502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
         };
     };
@@ -2838,7 +2624,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Short-lived download ticket. */
+            /** @description Short-lived download URL. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2851,29 +2637,21 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            413: components["responses"]["PayloadTooLarge"];
+            410: components["responses"]["Gone"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
+            503: components["responses"]["Unavailable"];
         };
     };
     listAssets: {
         parameters: {
             query?: {
                 kind?: "image" | "video" | "audio";
-                /** @description Comma-separated list of task_output, upload and url. */
-                source?: string;
-                /** @description Case-insensitive substring of the asset name. */
+                source?: "task_output" | "upload";
                 q?: string;
-                /** @description Only favorites (true) or only assets that are not favorites (false). */
                 favorite?: boolean;
-                /** @description Only assets in this collection of the same library (404 when it is not one). */
-                collectionId?: string;
-                /** @description Only the images of this character in the same library; an unknown id returns an empty page. */
-                entityId?: string;
+                model?: string;
+                tag?: string;
                 sort?: "recent" | "oldest" | "name" | "size";
-                cursor?: string;
-                limit?: number;
             };
             header?: never;
             path?: never;
@@ -2881,10 +2659,9 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description One page of assets. */
+            /** @description All matching assets. */
             200: {
                 headers: {
-                    "Cache-Control"?: "private, no-store";
                     [name: string]: unknown;
                 };
                 content: {
@@ -2896,15 +2673,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
+            503: components["responses"]["Unavailable"];
         };
     };
     createAsset: {
         parameters: {
             query?: never;
-            header: {
-                "Idempotency-Key": string;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -2928,34 +2703,10 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            410: components["responses"]["Gone"];
+            413: components["responses"]["PayloadTooLarge"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
             503: components["responses"]["Unavailable"];
-        };
-    };
-    getAssetUsage: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Plan, usage and limits. */
-            200: {
-                headers: {
-                    "Cache-Control"?: "private, no-store";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AssetQuotaEnvelope"];
-                };
-            };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
         };
     };
     getAsset: {
@@ -2972,7 +2723,6 @@ export interface operations {
             /** @description The asset. */
             200: {
                 headers: {
-                    "Cache-Control"?: "private, no-store";
                     [name: string]: unknown;
                 };
                 content: {
@@ -2982,6 +2732,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            410: components["responses"]["Gone"];
             429: components["responses"]["RateLimited"];
         };
     };
@@ -3007,8 +2758,9 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
+            503: components["responses"]["Unavailable"];
         };
     };
     renameAsset: {
@@ -3022,14 +2774,11 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    name?: string;
-                    favorite?: boolean;
-                };
+                "application/json": components["schemas"]["AssetUpdateRequest"];
             };
         };
         responses: {
-            /** @description The renamed asset. */
+            /** @description The updated asset. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3045,79 +2794,16 @@ export interface operations {
             429: components["responses"]["RateLimited"];
         };
     };
-    listAssetCharacters: {
-        parameters: {
-            query?: {
-                /** @description Only character exists today; omitting it means character. */
-                kind?: "character";
-                /** @description Only characters that contain this asset. */
-                assetId?: string;
-                cursor?: string;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description One page of characters. */
-            200: {
-                headers: {
-                    "Cache-Control"?: "private, no-store";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AssetEntityListEnvelope"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            429: components["responses"]["RateLimited"];
-            500: components["responses"]["ServerError"];
-        };
-    };
-    getAssetCharacter: {
+    listOpenAIModels: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                entityId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The character. */
-            200: {
-                headers: {
-                    "Cache-Control"?: "private, no-store";
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AssetEntityEnvelope"];
-                };
-            };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            429: components["responses"]["RateLimited"];
-        };
-    };
-    listOpenAIModels: {
-        parameters: {
-            query?: {
-                /** @description Only list models with this output modality. An unknown value returns `400` with `param` set to `modality`. */
-                modality?: "text" | "image" | "video" | "audio";
-            };
-            header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description OpenAI-style model list. */
+            /** @description Model list. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3127,17 +2813,42 @@ export interface operations {
                 };
             };
             401: components["responses"]["OpenAIError"];
-            403: components["responses"]["OpenAIError"];
             429: components["responses"]["OpenAIError"];
-            500: components["responses"]["OpenAIError"];
-            503: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
+        };
+    };
+    getOpenAIModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Model ID; contains `/` and is sent as path segments. */
+                model: components["parameters"]["ModelPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Model detail. */
+            200: {
+                headers: {
+                    "X-SparkRay-Model": components["headers"]["SparkRayModel"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIModel"];
+                };
+            };
+            401: components["responses"]["OpenAIError"];
+            404: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
         };
     };
     createChatCompletion: {
         parameters: {
             query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -3153,7 +2864,6 @@ export interface operations {
             200: {
                 headers: {
                     "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
-                    "X-SparkRay-Keepalive": components["headers"]["SparkRayKeepalive"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -3165,11 +2875,9 @@ export interface operations {
             401: components["responses"]["OpenAIError"];
             402: components["responses"]["OpenAIError"];
             403: components["responses"]["OpenAIError"];
-            404: components["responses"]["OpenAIError"];
-            409: components["responses"]["OpenAIError"];
-            413: components["responses"]["OpenAIError"];
             429: components["responses"]["OpenAIError"];
             500: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
             503: components["responses"]["OpenAIError"];
         };
     };
@@ -3177,7 +2885,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -3193,7 +2901,6 @@ export interface operations {
             200: {
                 headers: {
                     "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
-                    "X-SparkRay-Keepalive": components["headers"]["SparkRayKeepalive"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -3205,11 +2912,9 @@ export interface operations {
             401: components["responses"]["OpenAIError"];
             402: components["responses"]["OpenAIError"];
             403: components["responses"]["OpenAIError"];
-            404: components["responses"]["OpenAIError"];
-            409: components["responses"]["OpenAIError"];
-            413: components["responses"]["OpenAIError"];
             429: components["responses"]["OpenAIError"];
             500: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
             503: components["responses"]["OpenAIError"];
         };
     };
@@ -3217,7 +2922,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -3233,7 +2938,6 @@ export interface operations {
             200: {
                 headers: {
                     "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
-                    "X-SparkRay-Keepalive": components["headers"]["SparkRayKeepalive"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -3245,103 +2949,162 @@ export interface operations {
             401: components["responses"]["AnthropicError"];
             402: components["responses"]["AnthropicError"];
             403: components["responses"]["AnthropicError"];
-            404: components["responses"]["AnthropicError"];
-            409: components["responses"]["AnthropicError"];
-            413: components["responses"]["AnthropicError"];
             429: components["responses"]["AnthropicError"];
             500: components["responses"]["AnthropicError"];
+            502: components["responses"]["AnthropicError"];
             503: components["responses"]["AnthropicError"];
         };
     };
-    geminiGenerateContent: {
+    createEmbedding: {
         parameters: {
             query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
-            path: {
-                model: string;
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["GeminiGenerateContentRequest"];
+                "application/json": components["schemas"]["CompatibleRequest"];
             };
         };
         responses: {
-            /** @description One `GenerateContentResponse`. */
+            /** @description Embeddings response. */
             200: {
                 headers: {
                     "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
-                    "X-SparkRay-Keepalive": components["headers"]["SparkRayKeepalive"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["GeminiGenerateContentResponse"];
+                    "application/json": components["schemas"]["CompatibleResponse"];
                 };
             };
-            400: components["responses"]["GeminiError"];
-            401: components["responses"]["GeminiError"];
-            402: components["responses"]["GeminiError"];
-            403: components["responses"]["GeminiError"];
-            404: components["responses"]["GeminiError"];
-            409: components["responses"]["GeminiError"];
-            413: components["responses"]["GeminiError"];
-            429: components["responses"]["GeminiError"];
-            500: components["responses"]["GeminiError"];
-            503: components["responses"]["GeminiError"];
+            400: components["responses"]["OpenAIError"];
+            401: components["responses"]["OpenAIError"];
+            402: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            500: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
         };
     };
-    geminiStreamGenerateContent: {
+    createSpeech: {
         parameters: {
-            query?: {
-                alt?: "sse";
-            };
+            query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
-            path: {
-                model: string;
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["GeminiGenerateContentRequest"];
+                "application/json": components["schemas"]["CompatibleRequest"];
             };
         };
         responses: {
-            /** @description An SSE stream (`alt=sse`) or a JSON array of `GenerateContentResponse`. */
+            /** @description Audio bytes; the content type depends on the requested format. */
             200: {
                 headers: {
                     "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/event-stream": string;
-                    "application/json": components["schemas"]["GeminiGenerateContentResponse"][];
+                    "audio/*": string;
                 };
             };
-            400: components["responses"]["GeminiError"];
-            401: components["responses"]["GeminiError"];
-            402: components["responses"]["GeminiError"];
-            403: components["responses"]["GeminiError"];
-            404: components["responses"]["GeminiError"];
-            409: components["responses"]["GeminiError"];
-            413: components["responses"]["GeminiError"];
-            429: components["responses"]["GeminiError"];
-            500: components["responses"]["GeminiError"];
-            503: components["responses"]["GeminiError"];
+            400: components["responses"]["OpenAIError"];
+            401: components["responses"]["OpenAIError"];
+            402: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            500: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
+        };
+    };
+    createImage: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompatibleRequest"];
+            };
+        };
+        responses: {
+            /** @description Images response. */
+            200: {
+                headers: {
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompatibleResponse"];
+                };
+            };
+            400: components["responses"]["OpenAIError"];
+            401: components["responses"]["OpenAIError"];
+            402: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            500: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
+        };
+    };
+    createImageEdit: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompatibleRequest"];
+                "multipart/form-data": components["schemas"]["CompatibleRequest"];
+            };
+        };
+        responses: {
+            /** @description Images response. */
+            200: {
+                headers: {
+                    "X-SparkRay-Task-Id": components["headers"]["SparkRayTaskId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompatibleResponse"];
+                };
+            };
+            400: components["responses"]["OpenAIError"];
+            401: components["responses"]["OpenAIError"];
+            402: components["responses"]["OpenAIError"];
+            403: components["responses"]["OpenAIError"];
+            429: components["responses"]["OpenAIError"];
+            500: components["responses"]["OpenAIError"];
+            502: components["responses"]["OpenAIError"];
+            503: components["responses"]["OpenAIError"];
         };
     };
     createVideo: {
         parameters: {
             query?: never;
             header?: {
-                /** @description Stable key for one logical task submission; retained for 24 hours per account and bound to both the submitting API key and normalized request fingerprint. A sibling key receives 409 without the original task ID. */
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -3353,8 +3116,8 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The accepted task as a `video` object in `queued` state (an idempotent replay reports the current state). */
-            200: {
+            /** @description The accepted task as a `video` object. */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3366,11 +3129,8 @@ export interface operations {
             401: components["responses"]["OpenAIError"];
             402: components["responses"]["OpenAIError"];
             403: components["responses"]["OpenAIError"];
-            404: components["responses"]["OpenAIError"];
             409: components["responses"]["OpenAIError"];
-            413: components["responses"]["OpenAIError"];
             429: components["responses"]["OpenAIError"];
-            500: components["responses"]["OpenAIError"];
             503: components["responses"]["OpenAIError"];
         };
     };
@@ -3379,13 +3139,14 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                videoId: string;
+                /** @description Task ID. */
+                videoId: components["parameters"]["VideoIdPath"];
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Current video task state. */
+            /** @description Current video task. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3398,8 +3159,6 @@ export interface operations {
             403: components["responses"]["OpenAIError"];
             404: components["responses"]["OpenAIError"];
             429: components["responses"]["OpenAIError"];
-            500: components["responses"]["OpenAIError"];
-            503: components["responses"]["OpenAIError"];
         };
     };
     downloadVideoContent: {
@@ -3407,18 +3166,18 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                videoId: string;
+                /** @description Task ID. */
+                videoId: components["parameters"]["VideoIdPath"];
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Redirect to the signed media URL. The redirect must not be cached. */
-            302: {
+            /** @description Redirect to the media URL. */
+            307: {
                 headers: {
-                    /** @description Short-lived signed download URL. */
+                    /** @description Short-lived media URL. */
                     Location?: string;
-                    "Cache-Control"?: "no-store";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -3428,8 +3187,105 @@ export interface operations {
             404: components["responses"]["OpenAIError"];
             409: components["responses"]["OpenAIError"];
             429: components["responses"]["OpenAIError"];
-            500: components["responses"]["OpenAIError"];
-            503: components["responses"]["OpenAIError"];
+        };
+    };
+    webhookTaskSucceeded: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-SparkRay-Event": components["parameters"]["WebhookEventHeader"];
+                /** @description Delivery ID (`whd_…`). Deduplicate on it. */
+                "X-SparkRay-Delivery": components["parameters"]["WebhookDeliveryHeader"];
+                /** @description Unix seconds used in the signature. */
+                "X-SparkRay-Timestamp": components["parameters"]["WebhookTimestampHeader"];
+                /** @description `v1=` followed by hex(HMAC-SHA256(secret, timestamp + "." + raw body)). */
+                "X-SparkRay-Signature": components["parameters"]["WebhookSignatureHeader"];
+                /** @description Present during a secret rotation; same format, made with the previous secret. */
+                "X-SparkRay-Previous-Signature"?: components["parameters"]["WebhookPreviousSignatureHeader"];
+                "User-Agent"?: components["parameters"]["WebhookUserAgentHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebhookTaskEvent"];
+            };
+        };
+        responses: {
+            /** @description Any 2xx acknowledges the delivery. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    webhookTaskFailed: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-SparkRay-Event": components["parameters"]["WebhookEventHeader"];
+                /** @description Delivery ID (`whd_…`). Deduplicate on it. */
+                "X-SparkRay-Delivery": components["parameters"]["WebhookDeliveryHeader"];
+                /** @description Unix seconds used in the signature. */
+                "X-SparkRay-Timestamp": components["parameters"]["WebhookTimestampHeader"];
+                /** @description `v1=` followed by hex(HMAC-SHA256(secret, timestamp + "." + raw body)). */
+                "X-SparkRay-Signature": components["parameters"]["WebhookSignatureHeader"];
+                /** @description Present during a secret rotation; same format, made with the previous secret. */
+                "X-SparkRay-Previous-Signature"?: components["parameters"]["WebhookPreviousSignatureHeader"];
+                "User-Agent"?: components["parameters"]["WebhookUserAgentHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebhookTaskEvent"];
+            };
+        };
+        responses: {
+            /** @description Any 2xx acknowledges the delivery. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    webhookTest: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-SparkRay-Event": components["parameters"]["WebhookEventHeader"];
+                /** @description Delivery ID (`whd_…`). Deduplicate on it. */
+                "X-SparkRay-Delivery": components["parameters"]["WebhookDeliveryHeader"];
+                /** @description Unix seconds used in the signature. */
+                "X-SparkRay-Timestamp": components["parameters"]["WebhookTimestampHeader"];
+                /** @description `v1=` followed by hex(HMAC-SHA256(secret, timestamp + "." + raw body)). */
+                "X-SparkRay-Signature": components["parameters"]["WebhookSignatureHeader"];
+                /** @description Present during a secret rotation; same format, made with the previous secret. */
+                "X-SparkRay-Previous-Signature"?: components["parameters"]["WebhookPreviousSignatureHeader"];
+                "User-Agent"?: components["parameters"]["WebhookUserAgentHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebhookTestEvent"];
+            };
+        };
+        responses: {
+            /** @description Any 2xx acknowledges the delivery. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
 }
