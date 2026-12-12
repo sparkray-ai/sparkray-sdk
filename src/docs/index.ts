@@ -29,7 +29,7 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "account-setup",
     title: "Set up your account",
     summary:
-      "Go from no account to a working API key in about fifteen minutes. Sign up, verify your email, add funds, create a key and make a free test call, with every screen explained.",
+      "Go from no account to a working API key. Sign up, verify your email, add funds, create a key and make a free test call, with every screen explained.",
     keywords: ["account", "sign up", "register", "waitlist", "top up", "first key"],
   },
   {
@@ -49,7 +49,7 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "mcp",
     title: "MCP server",
     summary:
-      "Connect Claude, Cursor, VS Code and other AI assistants to SparkRay, then browse models, compare prices, generate media and collect results by chatting — with every paid step confirmed by you.",
+      "Connect Claude, Cursor, VS Code and other AI assistants to SparkRay, then browse models, check prices, generate media and collect results by chatting — with every paid step confirmed by you.",
     keywords: ["mcp", "model context protocol", "claude", "cursor", "assistant", "elicitation"],
   },
   {
@@ -121,8 +121,8 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "tasks",
     title: "Asynchronous tasks",
     summary:
-      "The createTask and recordInfo contracts, what each of the six states means, and how to choose between callbacks and polling.",
-    keywords: ["createTask", "recordInfo", "poll", "polling", "state", "cost", "outputs"],
+      "Create, read and list tasks with /v1/tasks, what each of the six states means, and how to choose between webhooks and polling.",
+    keywords: ["v1/tasks", "createTask", "poll", "polling", "state", "cost", "settled", "outputs"],
   },
   {
     slug: "media",
@@ -160,8 +160,8 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "webhooks",
     title: "Webhooks",
     summary:
-      "Distinguish v1 and v2 webhook payloads, select the correct task ID, and verify signatures with working Node.js, Python, and curl examples.",
-    keywords: ["callback", "hmac", "signature", "webhook", "raw body", "delivery", "retries"],
+      "Verify the X-SparkRay-Signature header against the raw body, handle task.succeeded and task.failed, and dedupe deliveries.",
+    keywords: ["callback", "hmac", "signature", "webhook", "raw body", "delivery", "task.succeeded", "task.failed"],
   },
   {
     slug: "idempotency",
@@ -173,14 +173,14 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "quotes-and-compatibility",
     title: "Quotes and protocol compatibility",
     summary:
-      "Get the exact price of a request before paying, submit it at that price, recover from a lost response, and know how the text and video compatibility APIs are priced.",
+      "Quote a request before paying, send the quoted amount as expectedCost so a higher price is refused, recover from a lost response, and know how the text and video compatibility APIs are priced.",
     keywords: [
       "quote",
       "quoteTask",
-      "estimatedCost",
-      "maxCharge",
+      "amountUsd",
+      "expectedCost",
       "40901",
-      "price drift",
+      "price changed",
       "openai",
       "responses",
       "chat completions",
@@ -191,7 +191,7 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "text-and-streaming",
     title: "Text and streaming",
     summary:
-      "Call text models in the official OpenAI, Anthropic or Google Gemini format, and handle conversations, tools, streams and costs correctly.",
+      "Call text models through the OpenAI-compatible chat completions and responses endpoints or the messages endpoint, and handle conversations, tools, streams and costs correctly.",
     keywords: [
       "text",
       "chat",
@@ -227,10 +227,10 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
   },
   {
     slug: "migrate-from-openai",
-    title: "Migrate from OpenAI or OpenRouter",
+    title: "Migrate from an OpenAI-compatible client",
     summary:
-      "Point existing OpenAI-library code at SparkRay. What changes (base URL, key, model ID), which request fields behave differently, and what to remove when you come from OpenRouter.",
-    keywords: ["openai", "openrouter", "migrate", "migration", "switch", "base url", "drop-in"],
+      "Point existing OpenAI-library code at SparkRay. What changes (base URL, key, model ID) and which request fields behave differently.",
+    keywords: ["openai", "openai-compatible", "migrate", "migration", "switch", "base url"],
   },
   {
     slug: "agents",
@@ -309,10 +309,9 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "billing",
     title: "Billing",
     summary:
-      "Priced in US dollars. Funds are held when a task is accepted, settled on success and returned in full on failure — plus adding funds, spend caps, balance history and invoices.",
+      "Direct USD pay-as-you-go. An amount is held when a task is accepted and settled when it finishes — plus adding funds, spend caps, balance history and invoices.",
     keywords: [
       "cost",
-      "credit",
       "balance",
       "payment",
       "billing",
@@ -339,7 +338,6 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
       "delete",
       "storage",
       "retention",
-      "per-request retention",
       "purge",
       "destroy",
     ],
@@ -355,7 +353,7 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "errors",
     title: "Errors",
     summary:
-      "Every business code, its HTTP status, what to do about it, and which retries are worth making.",
+      "Every error code in both response formats, its HTTP status, what to do about it, and which retries are worth making.",
     keywords: [
       "code",
       "request_id",
@@ -372,7 +370,7 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "limits",
     title: "Rate limits",
     summary:
-      "How the read and write request buckets work, what draws from each, the other limits you can run into, and why concurrency is a separate question.",
+      "What a 429 means, how to honor Retry-After and back off, and why too many active tasks is a separate limit.",
     keywords: ["rate", "quota", "retry-after", "throttling", "backoff", "concurrency"],
   },
   {
@@ -400,7 +398,7 @@ const definitions: Array<Omit<DocumentationEntry, "url">> = [
     slug: "faq",
     title: "FAQ",
     summary:
-      "Short answers to the questions people ask most about SparkRay, from free tiers and failed-task charges to cancelling tasks, keeping results and fixing common errors.",
+      "Short answers to the questions people ask most about SparkRay, from failed-task charges to keeping results and fixing common errors.",
     keywords: ["faq", "frequently asked questions"],
   },
   {
