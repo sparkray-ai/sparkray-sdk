@@ -1,17 +1,12 @@
-import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
 import { requireIdentifier } from "./identifiers.js";
 import type {
   Asset,
-  AssetCharacter,
-  AssetCharacterList,
   AssetDeleted,
   AssetList,
-  AssetUsage,
   CreateAssetInput,
   CreateAssetOptions,
-  ListAssetCharactersOptions,
   ListAssetsOptions,
   RequestOptions,
   SaveAssetFileOptions,
@@ -23,7 +18,7 @@ import type {
 /** Prefix of a saved asset's stable reference, as in `sparkray://a/ast_…`. */
 export const ASSET_URI_PREFIX = "sparkray://a/";
 
-const ASSET_NAME_MAX_CHARS = 80;
+const ASSET_NAME_MAX_CHARS = 120;
 
 /** One authenticated JSON call, as the client performs it. */
 export type AssetApiRequest = <T>(
@@ -41,6 +36,7 @@ export type AssetApiRequest = <T>(
 export interface AssetTransport {
   request: AssetApiRequest;
   uploadFile: (filePath: string, options: UploadFileOptions) => Promise<UploadedFile>;
+  generateIdempotencyKey: () => string;
 }
 
 /**
@@ -58,85 +54,6 @@ function assetPath(value: string): string {
   return `/assets/${encodeURIComponent(bareAssetId(value))}`;
 }
 
-/**
- * Follow `nextCursor` until the last page. A cursor that comes back twice would loop forever and
- * burn the rate limit for nothing, so it is refused.
- */
-async function* everyPage<T>(
-  firstCursor: string | undefined,
-  fetchPage: (cursor: string | undefined) => Promise<{ items: T[]; nextCursor?: string }>,
-  what: string,
-): AsyncGenerator<T, void, undefined> {
-  const seen = new Set<string>();
-  let cursor = firstCursor;
-  for (;;) {
-    const page = await fetchPage(cursor);
-    yield* page.items;
-    const next = page.nextCursor;
-    if (!next) return;
-    if (seen.has(next)) throw new TypeError(`${what} returned a cursor it had already returned`);
-    seen.add(next);
-    cursor = next;
-  }
-}
-
-/**
- * The characters of the library the key reaches: named sets of images arranged in the console,
- * read-only through the API. A character references assets instead of copying them, so each image
- * carries its own `sparkray://a/<id>` `uri`. To use a character in a generation request, put the
- * `uri` of its images, in order, into the model's reference image field.
- *
- * Personas became characters in the personal library on 2026-10-12. Existing `sparkray://p/<id>`
- * references keep resolving to the same images; new code should use the `sparkray://a/` references
- * listed here.
- *
- * Reach it as `client.assets.characters`; it is not meant to be constructed directly.
- */
-export class SparkRayAssetCharacters {
-  readonly #transport: AssetTransport;
-
-  constructor(transport: AssetTransport) {
-    this.#transport = transport;
-  }
-
-  /** One page of characters, newest first. Continue with `nextCursor`, or use {@link listAll}. */
-  async list(options: ListAssetCharactersOptions = {}): Promise<AssetCharacterList> {
-    const query = new URLSearchParams();
-    if (options.assetId !== undefined) query.set("assetId", bareAssetId(options.assetId));
-    if (options.cursor !== undefined) query.set("cursor", options.cursor);
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
-    return await this.#transport.request<AssetCharacterList>(
-      "GET",
-      `/assets/entities${query.size ? `?${query}` : ""}`,
-      { retryable: true, signal: options.signal },
-    );
-  }
-
-  /** Every character, page by page. `limit` sets the page size, not the total. */
-  listAll(
-    options: ListAssetCharactersOptions = {},
-  ): AsyncGenerator<AssetCharacter, void, undefined> {
-    return everyPage(
-      options.cursor,
-      (cursor) => this.list({ ...options, cursor }),
-      "character listing",
-    );
-  }
-
-  /**
-   * One character with its images in order, each with a fresh private `previewUrl`. An unknown
-   * character, and one outside the key's library, are both answered with 404.
-   */
-  async get(characterId: string, options: RequestOptions = {}): Promise<AssetCharacter> {
-    const id = requireIdentifier(characterId, "characterId");
-    return await this.#transport.request<AssetCharacter>(
-      "GET",
-      `/assets/entities/${encodeURIComponent(id)}`,
-      { retryable: true, signal: options.signal },
-    );
-  }
-}
-
 /** Cut on code points, not UTF-16 units, so a name never ends in half an emoji. */
 function defaultAssetName(filePath: string): string | undefined {
   const name = basename(filePath).trim();
@@ -145,38 +62,31 @@ function defaultAssetName(filePath: string): string | undefined {
 }
 
 /**
- * The asset library the key reaches: the personal library for a personal key, the team's shared
- * library for a team key. Files are kept until they are deleted, each with a stable `sparkray://a/<id>`
- * reference that works in any media field of model inputs sent with keys of the same workspace. With
- * a team key, the creator's current role decides what may change (see `usage().scope`).
+ * The asset library of the key's workspace. Files are kept until they are deleted, each with a
+ * stable `sparkray://a/<id>` reference that works in media fields of task inputs. Reading needs the
+ * `read_assets` permission; saving, renaming and deleting need `manage_assets`.
  *
- * Reach it as `client.assets`; it is not meant to be constructed directly. Responses never contain
- * a public or permanent link. `previewUrl` is a private preview signed for at most 20 minutes, so
- * store `uri`, never `previewUrl`.
+ * Reach it as `client.assets`; it is not meant to be constructed directly. Each asset carries a
+ * short-lived signed `url`: store `uri`, never `url`.
  *
  * Every method returns a promise; invalid arguments reject it rather than throwing synchronously.
  */
 export class SparkRayAssets {
   readonly #transport: AssetTransport;
-  /** Read-only access to the library's characters. */
-  readonly characters: SparkRayAssetCharacters;
 
   constructor(transport: AssetTransport) {
     this.#transport = transport;
-    this.characters = new SparkRayAssetCharacters(transport);
   }
 
   /**
-   * Save a file to the library. Saving the same source again returns the asset you already have
-   * and uses no extra space.
-   *
-   * The server requires `Idempotency-Key` on every save; one is generated when
-   * `options.idempotencyKey` is omitted, which also makes the transport-level retry safe.
+   * Save a task output or a committed upload to the library. Saving the same source again returns
+   * the asset you already have (`existing: true`) and uses no extra space, which also makes the
+   * automatic retry safe. An `Idempotency-Key` is sent too (generated when omitted).
    */
   async create(input: CreateAssetInput, options: CreateAssetOptions = {}): Promise<Asset> {
     const idempotencyKey =
       options.idempotencyKey === undefined
-        ? randomUUID()
+        ? this.#transport.generateIdempotencyKey()
         : requireIdentifier(options.idempotencyKey, "idempotencyKey");
     return await this.#transport.request<Asset>("POST", "/assets", {
       body: input,
@@ -186,29 +96,20 @@ export class SparkRayAssets {
     });
   }
 
-  /**
-   * One page of ready assets, newest first unless `sort` says otherwise. Continue with
-   * `nextCursor` and the same filters and `sort`, or use {@link listAll}.
-   */
+  /** Every matching asset in one response (the list is not paginated), plus usage and limits. */
   async list(options: ListAssetsOptions = {}): Promise<AssetList> {
     const query = new URLSearchParams();
     if (options.kind !== undefined) query.set("kind", options.kind);
-    if (options.source !== undefined) {
-      const sources: readonly string[] =
-        typeof options.source === "string" ? [options.source] : options.source;
-      if (sources.length > 0) query.set("source", sources.join(","));
-    }
+    if (options.source !== undefined) query.set("source", options.source);
     if (options.q !== undefined) query.set("q", options.q);
     if (options.favorite !== undefined) query.set("favorite", String(options.favorite));
-    if (options.collectionId !== undefined) {
-      query.set("collectionId", requireIdentifier(options.collectionId, "collectionId"));
-    }
-    if (options.entityId !== undefined) {
-      query.set("entityId", requireIdentifier(options.entityId, "entityId"));
+    for (const field of ["model", "tag"] as const) {
+      const value = options[field];
+      if (value === undefined) continue;
+      const values: readonly string[] = typeof value === "string" ? [value] : value;
+      for (const item of values) query.append(field, item);
     }
     if (options.sort !== undefined) query.set("sort", options.sort);
-    if (options.cursor !== undefined) query.set("cursor", options.cursor);
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
     return await this.#transport.request<AssetList>(
       "GET",
       `/assets${query.size ? `?${query}` : ""}`,
@@ -219,19 +120,13 @@ export class SparkRayAssets {
     );
   }
 
-  /**
-   * Every matching asset, page by page, following `nextCursor` until the last page. `limit` sets
-   * the page size, not the total; stop iterating to stop fetching.
-   */
-  listAll(options: ListAssetsOptions = {}): AsyncGenerator<Asset, void, undefined> {
-    return everyPage(
-      options.cursor,
-      (cursor) => this.list({ ...options, cursor }),
-      "asset listing",
-    );
+  /** Every matching asset, one at a time. */
+  async *listAll(options: ListAssetsOptions = {}): AsyncGenerator<Asset, void, undefined> {
+    const page = await this.list(options);
+    yield* page.items;
   }
 
-  /** One asset with a fresh private `previewUrl`. Accepts `ast_…` or `sparkray://a/ast_…`. */
+  /** One asset with a fresh signed `url`. Accepts `ast_…` or `sparkray://a/ast_…`. 410 when its file is gone. */
   async get(assetId: string, options: RequestOptions = {}): Promise<Asset> {
     return await this.#transport.request<Asset>("GET", assetPath(assetId), {
       retryable: true,
@@ -240,15 +135,16 @@ export class SparkRayAssets {
   }
 
   /**
-   * Rename an asset, mark or unmark it as a favorite, or both. Only the fields you pass change;
-   * the `uri` stays the same and repeating the request is safe.
+   * Rename an asset, mark or unmark it as a favorite, replace its tags, or any mix. Only the
+   * fields you pass change; the `uri` stays the same and repeating the request is safe.
    */
   async update(id: string, input: UpdateAssetInput, options: RequestOptions = {}): Promise<Asset> {
-    const body: { name?: string; favorite?: boolean } = {};
+    const body: { name?: string; favorite?: boolean; tags?: string[] } = {};
     if (input.name !== undefined) body.name = input.name;
     if (input.favorite !== undefined) body.favorite = input.favorite;
-    if (body.name === undefined && body.favorite === undefined) {
-      throw new TypeError("update needs a name, a favorite flag, or both");
+    if (input.tags !== undefined) body.tags = [...input.tags];
+    if (body.name === undefined && body.favorite === undefined && body.tags === undefined) {
+      throw new TypeError("update needs a name, a favorite flag, tags, or a mix");
     }
     return await this.#transport.request<Asset>("PATCH", assetPath(id), {
       body,
@@ -258,19 +154,11 @@ export class SparkRayAssets {
   }
 
   /**
-   * Delete an asset. It disappears at once and its `uri` stops working in new requests. Deleting
-   * an unknown or already deleted asset returns the same result, so repeating it is safe.
+   * Delete an asset. It disappears at once and its `uri` stops working in new requests. An unknown
+   * or already deleted asset answers 404 (`SparkRayNotFoundError`).
    */
   async delete(assetId: string, options: RequestOptions = {}): Promise<AssetDeleted> {
     return await this.#transport.request<AssetDeleted>("DELETE", assetPath(assetId), {
-      retryable: true,
-      signal: options.signal,
-    });
-  }
-
-  /** Your storage plan, what you have stored, the limits and how many assets you saved today. */
-  usage(options: RequestOptions = {}): Promise<AssetUsage> {
-    return this.#transport.request<AssetUsage>("GET", "/assets/usage", {
       retryable: true,
       signal: options.signal,
     });

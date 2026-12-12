@@ -26,24 +26,9 @@ export interface VerifiedWebhook<T extends WebhookPayload = WebhookPayload> {
   timestamp: number;
 }
 
-export type WebhookVerificationReason =
-  | "body_too_large"
-  | "invalid_json"
-  | "invalid_payload"
-  | "invalid_secret"
-  | "invalid_signature"
-  | "invalid_timestamp"
-  | "stale_timestamp";
+import { SparkRayWebhookVerificationError, type WebhookVerificationReason } from "../sdk/errors.js";
 
-export class SparkRayWebhookVerificationError extends Error {
-  readonly reason: WebhookVerificationReason;
-
-  constructor(reason: WebhookVerificationReason, message: string) {
-    super(message);
-    this.name = "SparkRayWebhookVerificationError";
-    this.reason = reason;
-  }
-}
+export { SparkRayWebhookVerificationError, type WebhookVerificationReason };
 
 function rawBytes(rawBody: string | Uint8Array): Uint8Array {
   return typeof rawBody === "string" ? new TextEncoder().encode(rawBody) : rawBody;

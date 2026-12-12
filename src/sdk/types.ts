@@ -1,45 +1,259 @@
-import type { components, operations } from "../generated/openapi.js";
+/* The SDK's own types, written against CONTRACT.md. They are deliberately independent of the
+   generated OpenAPI types (`@sparkray/sdk/openapi`) so that the SDK presents one normalized model
+   whichever surface answered; tests check the two agree where they overlap. Money is always a
+   decimal USD string. */
 
-export type ApiModel = components["schemas"]["APIModel"];
-export type ApiModelPrice = components["schemas"]["APIModelPrice"];
-export type ModelList = components["schemas"]["APIModelList"];
-export type Balance = components["schemas"]["Balance"];
-export type FundingOverview = components["schemas"]["FundingOverview"];
-export type FundingGrant = components["schemas"]["FundingGrantItem"];
-export type CreditFacility = components["schemas"]["CreditFacilityItem"];
-export type UsageReport = components["schemas"]["APIKeyUsageResponse"];
-export type TaskList = components["schemas"]["APIKeyTaskListResponse"];
-export type TaskListItem = components["schemas"]["APIKeyTaskItem"];
-export type TaskRecord = components["schemas"]["TaskRecord"];
-export type TaskState = TaskRecord["state"];
-/** One generated file in `output.assets`; on layer decomposition results it also carries `layer`. */
-export type TaskOutputAsset = components["schemas"]["TaskOutputAsset"];
-/** Timing and language details that speech-to-text models add next to the plain `output.text`. */
-export type TaskTranscript = components["schemas"]["TaskTranscript"];
-export type CreateTaskResult = components["schemas"]["CreateTaskResponse"];
-export type RetryTaskResult = components["schemas"]["RetryTaskResponse"];
-export type PurgeTaskResult = components["schemas"]["TaskPurgeResponse"];
-/* The server does not break this out as a named component, so it is taken from TaskRecord: the two
-   have to be the same union, or "what state is it in after being purged" would be answered one way
-   by the SDK and another by the contract. */
-export type TaskContentState = NonNullable<TaskRecord["contentState"]>;
-export type TaskRetention = components["schemas"]["TaskRetention"];
-export type UploadTicket = components["schemas"]["UploadURLResponse"];
-export type UploadedFile = components["schemas"]["FileCommitResponse"];
-export type DownloadTicket = components["schemas"]["DownloadURLResponse"];
-export type UploadContentType = components["schemas"]["UploadURLRequest"]["contentType"];
+/** `queued` | `running` | `succeeded` | `failed` | `expired` | `canceled`. */
+export type TaskState = "queued" | "running" | "succeeded" | "failed" | "expired" | "canceled";
+
+/**
+ * `present`: content is stored. `expired`: removed by the retention schedule. `purged`: removed
+ * with a purge call.
+ */
+export type TaskContentState = "present" | "expired" | "purged";
+
+/** One output file as read by {@link collectOutputFiles}. Every field is optional. */
+export interface OutputFile {
+  /** Output key accepted by `createDownloadUrl`. */
+  key?: string | undefined;
+  /** Short-lived URL. Never persist it or write it to logs. */
+  url?: string | undefined;
+  expiresAt?: string | undefined;
+  mime?: string | undefined;
+  role?: string | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
+  pending?: boolean | undefined;
+  unavailable?: boolean | undefined;
+}
+
+export interface TaskRetention {
+  outputsExpireAt?: string | undefined;
+  promptsExpireAt?: string | undefined;
+  source?: string | undefined;
+}
+
+/**
+ * One task, as `GET /v1/tasks/{id}` returns it.
+ *
+ * - `cost` is the reservation while `settled` is false and the final charge once it is true.
+ * - Terminal (`succeeded`, `failed`, `expired`, `canceled`) and "files downloadable" are separate
+ *   facts: check `output` and `contentState`.
+ * - `errorCode: "review_pending"` on a non-terminal task means the submission is being verified.
+ *   The task exists: keep the ID, keep polling, never resubmit.
+ * - `output` is model-specific JSON; see {@link collectOutputFiles} for a shape-tolerant reader.
+ */
+export interface TaskRecord {
+  taskId: string;
+  model: string;
+  state: TaskState;
+  cost?: string | undefined;
+  settled?: boolean | undefined;
+  createdAt?: string | undefined;
+  deadlineAt?: string | undefined;
+  completedAt?: string | undefined;
+  contentState?: TaskContentState | undefined;
+  retention?: TaskRetention | undefined;
+  input?: Record<string, unknown> | undefined;
+  output?: unknown;
+  errorCode?: string | undefined;
+  errorMessage?: string | undefined;
+  sourceTaskId?: string | undefined;
+  purgedAt?: string | undefined;
+  contentRemovedBy?: "user" | "system" | (string & {}) | undefined;
+}
+
+/**
+ * An accepted task create (or retry), normalized across surfaces.
+ *
+ * `estimatedCost` is the amount reserved, not the final charge. `pendingVerification` is true when
+ * the submission is being verified: the task exists, so keep `taskId` and poll - never resubmit.
+ * `idempotencyKey` is the key that was sent; keep it to replay the same create safely.
+ */
+export interface CreatedTask {
+  taskId: string;
+  model?: string | undefined;
+  state: TaskState;
+  estimatedCost?: string | undefined;
+  createdAt?: string | undefined;
+  sourceTaskId?: string | undefined;
+  pendingVerification: boolean;
+  idempotencyKey: string;
+  requestId?: string | undefined;
+}
+
+/** @deprecated Use {@link CreatedTask}. */
+export type CreateTaskResult = CreatedTask;
+/** @deprecated Use {@link CreatedTask}; a retry is a new task with `sourceTaskId` set. */
+export type RetryTaskResult = CreatedTask;
+
+/** One page of tasks, newest first. */
+export interface TaskList {
+  items: TaskRecord[];
+  hasMore: boolean;
+  /** Pass unchanged as `cursor` for the next page; absent on the last page. */
+  nextCursor?: string | undefined;
+}
+
+export interface PurgeTaskResult {
+  taskId: string;
+  contentState: "purged";
+  contentRemovedBy?: string | undefined;
+  purgedAt?: string | undefined;
+  billingRetained?: boolean | undefined;
+  mediaDeletionPending?: boolean | undefined;
+}
+
+/**
+ * A price estimate from `POST /api/v1/jobs/quote`. It reserves nothing, creates nothing and is not
+ * a locked price. Use {@link evaluateQuote} to decide whether it is usable.
+ */
+export interface TaskQuote {
+  serverTime?: string | undefined;
+  model?: string | undefined;
+  /** The amount that would be reserved for this exact input. */
+  amountUsd?: string | undefined;
+  /** Same value as `amountUsd` (older name). */
+  amount?: string | undefined;
+  currency?: string | undefined;
+  unit?: string | undefined;
+  quantity?: string | undefined;
+  priceType?: string | undefined;
+  billingMode?: string | undefined;
+  variant?: string | undefined;
+  unitPrice?: string | undefined;
+  unitAmount?: string | undefined;
+  /** Present only for some models. */
+  expectedAmountUsd?: string | undefined;
+  /** Worst case, present only for some models. */
+  maxAmountUsd?: string | undefined;
+  /** Present while a time-limited price applies. */
+  regularAmountUsd?: string | undefined;
+  offerLabel?: string | undefined;
+  offerPercent?: string | undefined;
+  offerEndsAt?: string | undefined;
+  billingRoutes?: string[] | undefined;
+  [field: string]: unknown;
+}
+
+/** The outcome of {@link evaluateQuote}: a quote that may be used as a price. */
+export interface QuoteCheck {
+  /** `amountUsd` (or `amount`) exactly as quoted; send it as `expectedCost`. */
+  amountUsd: string;
+  /** `max(amountUsd, maxAmountUsd)` when `maxAmountUsd` is usable, else `amountUsd`. */
+  worstCaseUsd: string;
+  amountNanos: bigint;
+  worstCaseNanos: bigint;
+  /** The ceiling that was checked, normalized, when one was given. */
+  maxCostUsd?: string | undefined;
+}
+
+export interface Balance {
+  /** Same as `available`. */
+  balance: string;
+  available: string;
+  held: string;
+  currency: string;
+}
+
+export interface UsageReport {
+  from: string;
+  to: string;
+  timeZone: string;
+  totalCalls: number;
+  totalSpend: string;
+  pendingCalls: number;
+  heldUsd: string;
+  days: Array<Record<string, unknown>>;
+  models: Array<Record<string, unknown>>;
+  origins: Array<Record<string, unknown>>;
+  keys: Array<Record<string, unknown>>;
+}
+
+/** One entry of `GET /v1/models`: an ID only - no price, no schema. */
+export interface ModelId {
+  id: string;
+  object: "model";
+  created?: number | undefined;
+  owned_by?: string | undefined;
+  modality?: string | undefined;
+  tasks?: string[] | undefined;
+}
+
+export interface ModelIdList {
+  object: "list";
+  data: ModelId[];
+}
+
+/** One catalog row from `GET /api/v1/models` (prices included). Fields beyond `model` vary. */
+export interface ApiModel {
+  model?: string | undefined;
+  slug?: string | undefined;
+  modality?: string | undefined;
+  [field: string]: unknown;
+}
+
+/** `GET /api/v1/models` returns the catalog rows; their exact layout is model-catalog specific. */
+export interface ModelList {
+  items?: ApiModel[] | undefined;
+  [field: string]: unknown;
+}
+
+/**
+ * Media type of an upload, e.g. `image/png`. The server does not restrict it at upload time;
+ * whether a model accepts the file is decided when the task input is validated.
+ */
+export type UploadContentType = string;
+
+export interface UploadTicket {
+  fileId: string;
+  key?: string | undefined;
+  uploadUrl: string;
+  method: string;
+  headers: Record<string, string>;
+  expiresAt?: string | undefined;
+  maxBytes: number;
+}
+
+/** A committed upload. Put `uri` (`sparkray://f/…`) into task `input`. Uploads are temporary. */
+export interface UploadedFile {
+  fileId: string;
+  status: string;
+  bytes: number;
+  contentType: string;
+  sha256?: string | undefined;
+  uri: string;
+  expiresAt?: string | undefined;
+}
+
+/** A short-lived signed URL. Never persist it or write it to logs. */
+export interface DownloadTicket {
+  key: string;
+  url: string;
+  expiresAt: string;
+}
 
 export interface CreateTaskInput {
   model: string;
-  input: Record<string, unknown>;
+  input?: Record<string, unknown> | undefined;
+  /** Public HTTPS URL that receives `task.succeeded` / `task.failed`. */
+  webhookUrl?: string | undefined;
+  /** @deprecated Older name of `webhookUrl`; sent as `webhookUrl`. */
   callBackUrl?: string | undefined;
-  /** Five-minute quote bound to the exact original request; amounts stay USD decimal strings. */
-  quoteId?: string;
-  expectedCost?: string;
+  /**
+   * Decimal USD. When the reservation would be higher the server refuses (409) and creates
+   * nothing. {@link SparkRayClient.run} sets it from the quote for you.
+   */
+  expectedCost?: string | undefined;
+}
+
+export interface QuoteTaskInput {
+  model: string;
+  input?: Record<string, unknown> | undefined;
 }
 
 export interface ListModelsOptions {
-  modality?: "image" | "video" | "audio" | "text" | undefined;
+  modality?: string | undefined;
   provider?: string | undefined;
   task?: string | undefined;
   search?: string | undefined;
@@ -53,19 +267,30 @@ export interface RequestOptions {
 }
 
 export interface ListTasksOptions extends RequestOptions {
-  /** Half-open UTC date range; keep dates fixed while paging. Defaults to 7 days, max 92. */
-  from?: string;
-  to?: string;
-  state?: TaskState;
-  model?: string;
-  limit?: number;
-  /** Pass the server-returned cursor through unchanged; never construct one. */
-  cursor?: string;
+  /** 1–100; the server defaults to 50. */
+  limit?: number | undefined;
+  /** Pass the previous page's `nextCursor` unchanged; never construct one. */
+  cursor?: string | undefined;
+  state?: TaskState | readonly TaskState[] | undefined;
+  model?: string | readonly string[] | undefined;
+  /** Inclusive, RFC 3339 or `YYYY-MM-DD` (UTC). */
+  from?: string | undefined;
+  /** Exclusive, RFC 3339 or `YYYY-MM-DD` (UTC). */
+  to?: string | undefined;
+  /** Exact task ID. */
+  id?: string | undefined;
+  /** Exact task or request ID. */
+  q?: string | undefined;
 }
 
 export interface UsageOptions extends RequestOptions {
-  from?: string;
-  to?: string;
+  /** UTC date, inclusive. */
+  from?: string | undefined;
+  /** UTC date, inclusive. */
+  to?: string | undefined;
+  model?: string | undefined;
+  state?: string | undefined;
+  origin?: string | undefined;
 }
 
 export interface ApiResponseMetadata {
@@ -78,83 +303,88 @@ export interface ApiResponseMetadata {
 }
 
 export interface BillableRequestOptions extends RequestOptions {
+  /**
+   * Sent as `Idempotency-Key` (max 255 characters). One is generated per call when omitted and
+   * reused for every automatic retry of that call. Pass your own to replay the same logical create
+   * after a crash or an ambiguous outcome; a changed request always needs a new key.
+   */
   idempotencyKey?: string | undefined;
 }
 
-export interface CreateTaskOptions extends BillableRequestOptions {
-  /**
-   * Retention for this one task's generated media, result payload, prompt and other input text, in whole seconds, sent as
-   * `X-SparkRay-Retention`.
-   *
-   * It only ever shortens: the server keeps the smallest of this value, the account
-   * retention settings and the platform maximum, so a request cannot buy back a longer
-   * window than the account allows. `0` removes the outputs as soon as the task reaches a
-   * terminal state. An oversized value is clamped by the server rather than rejected, and
-   * the accepted deadlines come back in `TaskRecord.retention`.
-   */
-  retentionSeconds?: number | undefined;
+export type CreateTaskOptions = BillableRequestOptions;
 
-  /**
-   * Hold the connection open for up to this many seconds so the first poll is unnecessary,
-   * sent as the `wait` query parameter.
-   *
-   * **It does not guarantee a finished task.** Reaching a terminal state within the budget
-   * returns the full task record; running out of budget returns the ordinary accepted
-   * response, exactly as if you had not asked. The two have the same shape and differ only
-   * in `state`, so branch on {@link isTerminal} rather than on the fact that you passed this.
-   *
-   * The server clamps anything above 60 and ignores anything that is not a positive integer,
-   * so nothing is clamped here. Disconnecting stops the wait and nothing else: the task keeps
-   * running and is billed as usual.
-   */
-  waitSeconds?: number | undefined;
+/** `Idempotency-Key` is at most 200 characters on retry. */
+export interface RetryTaskOptions extends BillableRequestOptions {
+  /** Positive decimal USD ceiling for the new task's reservation. */
+  expectedCost?: string | undefined;
 }
 
 export interface WaitForTaskOptions extends RequestOptions {
-  /** Fixed interval when set; otherwise backs off from 2s up to 10s. */
-  intervalMs?: number;
-  timeoutMs?: number;
+  /** Fixed poll interval when set; otherwise starts at 2 s and backs off to 5 s. */
+  intervalMs?: number | undefined;
+  /** Overall local wait. Defaults to the task's `deadlineAt` plus 60 s. */
+  timeoutMs?: number | undefined;
   onUpdate?: ((task: TaskRecord) => void | Promise<void>) | undefined;
+  /** Throw {@link SparkRayTaskFailedError} for `failed` / `expired` / `canceled`. Default false. */
+  throwOnFailure?: boolean | undefined;
 }
 
-export interface RunTaskOptions extends WaitForTaskOptions, CreateTaskOptions {
+export interface SpendConfirmation {
+  quote: TaskQuote;
+  check: QuoteCheck;
+}
+
+export interface GuardOptions {
+  /** Refuse when the worst-case quoted amount is above this decimal USD ceiling. */
+  maxCostUsd?: string | number | undefined;
+  /**
+   * Called after the quote passed every check and before anything is created. Only a literal
+   * `true` approves the spend; anything else (including a thrown error) blocks it.
+   */
+  confirm?: ((details: SpendConfirmation) => boolean | Promise<boolean>) | undefined;
+}
+
+export interface CreateGuardedTaskOptions extends GuardOptions, BillableRequestOptions {}
+
+export interface GuardedTask {
+  task: CreatedTask;
+  quote: TaskQuote;
+  check: QuoteCheck;
+}
+
+export interface RunTaskOptions
+  extends GuardOptions,
+    BillableRequestOptions,
+    Omit<WaitForTaskOptions, "throwOnFailure"> {
   /**
    * Persist the task identity as soon as it is accepted; a local wait timeout does not cancel the
    * remote task.
    */
-  onAccepted?: ((task: CreateTaskResult) => void | Promise<void>) | undefined;
+  onAccepted?: ((task: CreatedTask) => void | Promise<void>) | undefined;
+}
+
+export interface StreamTaskInput {
+  model: string;
+  input?: Record<string, unknown> | undefined;
+}
+
+export interface StreamTaskOptions extends RequestOptions {
+  /** Optional `Idempotency-Key`. Streams are never retried by the SDK either way. */
+  idempotencyKey?: string | undefined;
 }
 
 export interface ProbeResult {
   path: "/healthz" | "/readyz";
-  /**
-   * Whether this particular probe answered 2xx.
-   *
-   * `/readyz` is always false on the public surface by design, so reading this field on its own
-   * leads to the wrong conclusion. To judge whether the service is usable, read
-   * {@link ServiceStatus.operational}.
-   */
+  /** Whether this probe answered 2xx. Judge usability by {@link ServiceStatus.operational}. */
   ok: boolean;
-  /**
-   * The HTTP status this probe answered with.
-   *
-   * A 404 on `/readyz` means this deployment does not expose a readiness probe on this surface - a
-   * readiness check reveals the state of the database and Redis, so the server registers it only in
-   * the admin process. That is not a fault. Genuine unreadiness answers 503.
-   */
+  /** A 404 on `/readyz` means this deployment does not expose that probe, not that it is unready. */
   status: number;
   body: string;
   error?: string;
 }
 
 export interface ServiceStatus {
-  /**
-   * True when `/healthz` passes and `/readyz` either passes or is absent altogether (404).
-   *
-   * The public-facing process does not register `/readyz` by design, because it would reveal the
-   * state of the database and Redis; a 404 means "that probe does not apply to this deployment"
-   * rather than "not ready". Unreadiness answers 503.
-   */
+  /** True when `/healthz` passes and `/readyz` passes or is absent (404). */
   operational: boolean;
   health: ProbeResult;
   readiness: ProbeResult;
@@ -162,27 +392,35 @@ export interface ServiceStatus {
 }
 
 export interface SparkRayClientOptions {
+  /** Defaults to `SPARKRAY_API_KEY`. */
   apiKey?: string | undefined;
+  /**
+   * API origin, default `https://api.sparkray.ai` (or `SPARKRAY_API_BASE_URL`). A trailing
+   * `/api/v1` or `/v1` is accepted and ignored, so older values keep working.
+   */
   apiBaseUrl?: string | undefined;
+  /** Origin for `getStatus` probes; defaults to the API origin (or `SPARKRAY_SERVICE_BASE_URL`). */
   serviceBaseUrl?: string | undefined;
   /** One API call. 1–120000, default 30000. */
   timeoutMs?: number;
-  /**
-   * The upload leg that moves the bytes, kept apart from `timeoutMs`.
-   *
-   * 1–3600000, default 600000. Audio and video go up to 90 MiB, which 30 seconds only covers at a
-   * sustained 25 Mbps; the request would be cut mid-transfer and reported as a local timeout.
-   */
+  /** The upload leg that moves the bytes. 1–3600000, default 600000. */
   uploadTimeoutMs?: number;
+  /** Automatic retries per call, 0–5, default 2. */
   maxRetries?: number;
+  /** Exponential backoff base, default 500 ms. */
   retryBaseDelayMs?: number;
+  /** Backoff cap, default 8000 ms. */
   maxRetryDelayMs?: number;
+  /** A `Retry-After` longer than this surfaces the error instead of sleeping. Default 60000 ms. */
+  maxRetryAfterMs?: number;
   fetch?: typeof fetch | undefined;
   now?: (() => number) | undefined;
   random?: (() => number) | undefined;
   sleep?: ((milliseconds: number, signal?: AbortSignal) => Promise<void>) | undefined;
+  /** Generates idempotency keys; defaults to `crypto.randomUUID`. */
+  generateIdempotencyKey?: (() => string) | undefined;
   /**
-   * Receives status and tracing metadata only — never the key, request body or media. Callback
+   * Receives status and tracing metadata only - never the key, request body or media. Callback
    * errors don't change the request result.
    */
   onResponse?: ((metadata: ApiResponseMetadata) => void | Promise<void>) | undefined;
@@ -196,115 +434,101 @@ export interface UploadFileOptions extends RequestOptions {
   contentType?: UploadContentType | undefined;
 }
 
-export type TaskQuote = components["schemas"]["TaskQuoteResponse"];
+export interface ImportFileInput {
+  url: string;
+  token?: string | undefined;
+}
 
-export type Asset = components["schemas"]["Asset"];
-export type AssetKind = Asset["kind"];
-export type AssetSource = Asset["source"];
-export type AssetList = components["schemas"]["AssetList"];
-export type AssetPlan = components["schemas"]["AssetPlan"];
-/**
- * Plan, usage and limits of the allowance behind the key's library. `lifetimeTopupUsd` and
- * `topupToNextTierUsd` are omitted when `scope.canTopUp` is false (a team key whose creator is not
- * the owner), so read them as optional.
- */
-export type AssetUsage = components["schemas"]["AssetQuota"];
-/** Which library the key reaches — personal, or a team's shared one — and what it may do there. */
-export type AssetScope = components["schemas"]["AssetScope"];
-export type AssetRole = AssetScope["role"];
-export type AssetDeleted = components["schemas"]["AssetDeletedEnvelope"]["data"];
+/* ------------------------------------------------------------------ assets */
 
-/** Fields every save request may carry, whatever the source. */
+export type AssetKind = "image" | "video" | "audio";
+export type AssetSource = "upload" | "task_output";
+
+/** A saved asset. Store `uri` (`sparkray://a/…`), never the short-lived signed `url`. */
+export interface Asset {
+  id: string;
+  uri: string;
+  /** Short-lived signed URL; empty when signing failed. Never persist it. */
+  url: string;
+  urlExpiresAt?: string | undefined;
+  name: string;
+  kind: AssetKind;
+  contentType: string;
+  bytes: number;
+  source: AssetSource;
+  /** The task or upload the asset was saved from. */
+  sourceId: string;
+  favorite: boolean;
+  tags: string[];
+  /** Model that generated the asset; empty for uploads. */
+  model: string;
+  width?: number | undefined;
+  height?: number | undefined;
+  durationSeconds?: number | undefined;
+  workspaceId?: string | undefined;
+  canRename?: boolean | undefined;
+  canDelete?: boolean | undefined;
+  createdAt: string;
+  /** True on create when the same source was already saved. */
+  existing?: boolean | undefined;
+}
+
+/** Every matching asset in one response; the list is not paginated. */
+export interface AssetList {
+  items: Asset[];
+  usage: { count: number; bytes: number };
+  limits: { maxCount: number; maxBytes: number; maxFileBytes: number; nameMaxChars: number };
+  /** Always null. */
+  nextCursor?: null | undefined;
+}
+
+export interface AssetDeleted {
+  id: string;
+  deleted: true;
+}
+
 export interface CreateAssetCommon {
-  /** Up to 80 characters; the server defaults to "Saved asset". */
+  /** Up to 120 characters. */
   name?: string | undefined;
 }
 
 /**
- * Where the saved file comes from. Exactly one source per request:
- *
- * - `task_output`: one of your own successful tasks (with a team key, one of the team's), picked by
- *   output `key` or zero-based `index` (the order of `output.assets` in the task record).
- * - `upload`: a committed upload, as `fil_…` or `sparkray://f/fil_…`.
- * - `url`: a public `http` or `https` address on port 80 or 443, without credentials. The server
- *   downloads it once and reads the type from the file itself.
+ * Exactly one source per request: an output of a task this key created (`key` is required when
+ * the task has more than one output), or a committed upload (`fil_…`).
  */
 export type CreateAssetInput =
-  | (CreateAssetCommon & {
-      source: "task_output";
-      taskId: string;
-      key?: string | undefined;
-      index?: number | undefined;
-    })
-  | (CreateAssetCommon & { source: "upload"; fileId: string })
-  | (CreateAssetCommon & { source: "url"; url: string });
+  | (CreateAssetCommon & { source: "task_output"; taskId: string; key?: string | undefined })
+  | (CreateAssetCommon & { source: "upload"; fileId: string });
 
 export interface CreateAssetOptions extends RequestOptions {
-  /**
-   * Sent as `Idempotency-Key`, which the server requires on every save. A fresh UUID is used when
-   * omitted; pass your own to replay the same save safely after an uncertain response, for example
-   * across a process restart. The server binds the key to the exact request for 24 hours.
-   */
+  /** Sent as `Idempotency-Key`; generated when omitted and reused for automatic retries. */
   idempotencyKey?: string | undefined;
 }
 
-/**
- * Order of an asset listing: `recent` (the default, newest first), `oldest`, `name` (A to Z,
- * ignoring case) or `size` (largest first).
- */
-export type AssetSort = NonNullable<
-  NonNullable<operations["listAssets"]["parameters"]["query"]>["sort"]
->;
+export type AssetSort = "recent" | "oldest" | "name" | "size";
 
 export interface ListAssetsOptions extends RequestOptions {
   kind?: AssetKind | undefined;
-  /** One source, or several; several are sent comma-separated. */
-  source?: AssetSource | readonly AssetSource[] | undefined;
-  /** Case-insensitive substring of the asset name, up to 80 characters. */
+  source?: AssetSource | undefined;
+  /** Case-insensitive substring over name, model and tags. */
   q?: string | undefined;
-  /** `true` lists only favorites, `false` only assets that are not favorites. */
   favorite?: boolean | undefined;
-  /**
-   * Only the assets in this folder (a collection of the same library). Folders are created and
-   * edited in the console; an id outside the key's library is answered with 404.
-   */
-  collectionId?: string | undefined;
-  /** Only the images of this character (see `assets.characters`); an unknown id gives an empty page. */
-  entityId?: string | undefined;
-  /** Defaults to `recent`. A cursor only works with the `sort` it came from. */
+  /** One model, or several (repeated). */
+  model?: string | readonly string[] | undefined;
+  /** One tag, or several (repeated; all must match). */
+  tag?: string | readonly string[] | undefined;
+  /** Defaults to `recent`. */
   sort?: AssetSort | undefined;
-  /**
-   * Pass the previous page's `nextCursor` unchanged, with the same `sort`; never construct one. A
-   * cursor sent with a different `sort` is rejected with 400.
-   */
-  cursor?: string | undefined;
-  /** Page size, 1–100; the server defaults to 100. */
-  limit?: number | undefined;
 }
 
-/**
- * What to change on an asset: its `name` (1–80 characters), its `favorite` mark, or both. Only
- * the fields you pass change, and the `uri` stays the same. Favorites belong to the library, so
- * everyone in a team sees the same ones.
- */
-export type UpdateAssetInput =
-  | { name: string; favorite?: boolean | undefined }
-  | { name?: string | undefined; favorite: boolean };
-
-/** A named, ordered set of images in the library, as `GET /api/v1/assets/entities` returns it. */
-export type AssetCharacter = components["schemas"]["AssetEntity"];
-export type AssetCharacterList = components["schemas"]["AssetEntityListEnvelope"]["data"];
-
-export interface ListAssetCharactersOptions extends RequestOptions {
-  /** Only the characters that contain this asset, as `ast_…` or `sparkray://a/ast_…`. */
-  assetId?: string | undefined;
-  /** Pass the previous page's `nextCursor` unchanged; never construct one. */
-  cursor?: string | undefined;
-  /** Page size, 1–100; the server defaults to 50. */
-  limit?: number | undefined;
+/** What to change: `name` (1–120 characters), `favorite`, `tags` (replaces all tags), or any mix. */
+export interface UpdateAssetInput {
+  name?: string | undefined;
+  favorite?: boolean | undefined;
+  tags?: readonly string[] | undefined;
 }
 
 export interface SaveAssetFileOptions extends UploadFileOptions {
-  /** Defaults to the file's base name, cut to 80 characters. */
+  /** Defaults to the file's base name, cut to 120 characters. */
   name?: string | undefined;
 }

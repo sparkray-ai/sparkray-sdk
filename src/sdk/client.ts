@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { SDK_VERSION } from "../generated/package-version.js";
@@ -6,36 +7,52 @@ import { decodeBase64Media } from "./base64.js";
 import { unusedProxyHint } from "./env-proxy.js";
 import { requireIdentifier } from "./identifiers.js";
 import { MAX_API_RESPONSE_BYTES, describeForeignBody, readResponseText } from "./response-body.js";
+import { evaluateQuote, normalizeMaxCost } from "./spend-guard.js";
+import { openTaskStream, type TaskStream } from "./stream.js";
+import { isTerminal, normalizeCreatedTask, normalizeTaskList, normalizeTaskRecord } from "./tasks.js";
+import { parseUsdNanos } from "./money.js";
 export { MAX_API_RESPONSE_BYTES } from "./response-body.js";
 
 import {
   SparkRayApiError,
+  SparkRayConcurrencyLimitError,
+  SparkRaySpendDeclinedError,
+  SparkRayTaskFailedError,
   SparkRayTimeoutError,
   SparkRayTransportError,
   SparkRayUploadError,
   SparkRayWaitTimeoutError,
+  createApiError,
+  isConcurrencyLimit,
 } from "./errors.js";
 import type {
   ApiModel,
   Balance,
   BillableRequestOptions,
+  CreateGuardedTaskOptions,
   CreateTaskInput,
   CreateTaskOptions,
-  CreateTaskResult,
+  CreatedTask,
   DownloadTicket,
+  GuardedTask,
+  ImportFileInput,
   ListModelsOptions,
   ListTasksOptions,
-  TaskList,
+  ModelIdList,
   ModelList,
   ProbeResult,
   PurgeTaskResult,
+  QuoteTaskInput,
   RequestOptions,
+  RetryTaskOptions,
   RunTaskOptions,
-  RetryTaskResult,
   ServiceStatus,
   SparkRayClientOptions,
-  TaskRecord,
+  StreamTaskInput,
+  StreamTaskOptions,
+  TaskList,
   TaskQuote,
+  TaskRecord,
   UploadBytesOptions,
   UploadContentType,
   UploadedFile,
@@ -46,59 +63,49 @@ import type {
   WaitForTaskOptions,
 } from "./types.js";
 
-export const DEFAULT_API_BASE_URL = "https://api.sparkray.ai/api/v1";
+export const DEFAULT_API_BASE_URL = "https://api.sparkray.ai";
 export const DEFAULT_SERVICE_BASE_URL = "https://api.sparkray.ai";
 export const DEFAULT_TIMEOUT_MS = 30_000;
 /**
  * The timeout for the hop that uploads straight to object storage, kept separate from "one API
- * call".
- *
- * `DEFAULT_TIMEOUT_MS` is 30 seconds with a 120-second ceiling, which is reasonable for a JSON
- * request and not for moving bytes: the audio and video limit is 90 MiB, so 30 seconds demands a
- * sustained 25 Mbps upstream, and even the full 120 seconds demands 6.3 Mbps. On a real network
- * this severs the connection halfway through, and the error reads `request exceeded the local
- * 30000ms timeout` - which looks like a network problem when the client did the cutting. Ten
- * minutes is exactly enough for 90 MiB at 1.2 Mbps, and is the same order as the server's
- * 600-second media duration limit.
- *
- * `uploadTimeoutMs` overrides it, and is not bound by that 120-second ceiling, which constrains API
- * calls rather than uploads.
+ * call": moving tens of megabytes in 30 seconds demands a fast, steady upstream, and cutting the
+ * connection halfway reads like a network fault when the client did the cutting.
  */
 export const DEFAULT_UPLOAD_TIMEOUT_MS = 10 * 60_000;
-export const DEFAULT_WAIT_TIMEOUT_MS = 10 * 60_000;
+/** A task's `deadlineAt` is `createdAt` + 20 minutes; waits default to that plus this grace. */
+export const DEFAULT_WAIT_GRACE_MS = 60_000;
+/** Used for the wait until a task record (and its `deadlineAt`) has been read. */
+export const DEFAULT_WAIT_TIMEOUT_MS = 20 * 60_000 + DEFAULT_WAIT_GRACE_MS;
 export const DEFAULT_WAIT_INTERVAL_MS = 2_000;
+export const MAX_DEFAULT_WAIT_INTERVAL_MS = 5_000;
+export const DEFAULT_MAX_RETRIES = 2;
+export const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+export const DEFAULT_MAX_RETRY_DELAY_MS = 8_000;
+export const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 
-interface Envelope<T> {
-  code: number;
-  msg: string;
-  data: T;
-  request_id: string;
-}
+type Surface = "job" | "unified";
+type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 
 interface RequestConfiguration {
+  surface: Surface;
   body?: unknown;
   headers?: Record<string, string> | undefined;
   retryable?: boolean;
   signal?: AbortSignal | undefined;
-  /** Overrides the local timeout for this one call. Needed only when the server holds the
-   * connection longer for a given request - see `wait`. */
   timeoutMs?: number | undefined;
+  /** The key capability this route needs; used to word a 403. */
+  capability?: string | undefined;
+  /** Set for the quote endpoint, where 503 means pricing is unavailable. */
+  quote?: boolean | undefined;
 }
 
-const TERMINAL_STATES = new Set(["succeeded", "failed", "canceled", "expired"]);
-
-/**
- * Whether this task has reached a terminal state and will not change again.
- *
- * Branch on this whenever a task is created with `waitSeconds`: what comes back may be a terminal
- * record, or it may be the acceptance response returned once the wait budget ran out. The two have
- * the same shape and differ only in `state`, so the assumption "I passed wait, so it must be
- * finished" silently carries a still-running task forward.
- */
-export function isTerminal(task: { state?: string }): boolean {
-  return task.state !== undefined && TERMINAL_STATES.has(task.state);
+interface ApiResult<T> {
+  data: T;
+  requestId: string | undefined;
+  status: number;
 }
-const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 const CONTENT_TYPES_BY_EXTENSION = {
   ".gif": "image/gif",
   ".jpeg": "image/jpeg",
@@ -109,7 +116,6 @@ const CONTENT_TYPES_BY_EXTENSION = {
   ".webm": "video/webm",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
-  // Reference documents, for fields such as `reference_file_url`.
   ".pdf": "application/pdf",
   ".doc": "application/msword",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -122,20 +128,8 @@ const CONTENT_TYPES_BY_EXTENSION = {
   ".numbers": "application/vnd.apple.numbers",
   ".txt": "text/plain",
   ".md": "text/markdown",
-  // LoRA weights, for `loras[].path`; commit checks that the file is a complete safetensors file.
   ".safetensors": "application/octet-stream",
 } as const satisfies Record<string, UploadContentType>;
-
-/* Fails to compile when the contract accepts an upload type that no extension maps to. The upload
-   types come from the generated contract while this table is written by hand, and the contract
-   once gained twelve document types that the table never heard of: `uploadFile("brief.pdf")` then
-   refused a file the server would have taken. Regenerating the types now turns that gap red. */
-type UnmappedUploadType = Exclude<
-  UploadContentType,
-  (typeof CONTENT_TYPES_BY_EXTENSION)[keyof typeof CONTENT_TYPES_BY_EXTENSION]
->;
-const everyUploadTypeHasAnExtension: [UnmappedUploadType] extends [never] ? true : never = true;
-void everyUploadTypeHasAnExtension;
 
 function isLoopbackOrInternal(hostname: string): boolean {
   const normalized = hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -147,7 +141,11 @@ function isLoopbackOrInternal(hostname: string): boolean {
   );
 }
 
-function normalizeBaseUrl(value: string, label: string): string {
+/**
+ * Validate a base URL and reduce it to the origin (plus any proxy path prefix). A trailing
+ * `/api/v1` or `/v1` is dropped, because the client addresses both surfaces from one origin.
+ */
+function normalizeOrigin(value: string, label: string): string {
   let url: URL;
   try {
     url = new URL(value);
@@ -161,13 +159,13 @@ function normalizeBaseUrl(value: string, label: string): string {
   }
   if (url.username || url.password) throw new TypeError(`${label} must not contain credentials`);
   if (url.search || url.hash) throw new TypeError(`${label} must not contain a query or fragment`);
-  return url.toString().replace(/\/$/, "");
+  return url
+    .toString()
+    .replace(/\/+$/, "")
+    .replace(/\/(?:api\/)?v1$/, "");
 }
 
-/**
- * A failure envelope may carry `data: {"reason": "<code>"}`. Any non-empty string is passed
- * through verbatim, so a reason added on the server later still reaches the caller.
- */
+/** A failure envelope may carry `data: {"reason": "<code>"}`; any non-empty string is kept. */
 function failureReason(data: unknown): string | undefined {
   if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
   const reason = (data as { reason?: unknown }).reason;
@@ -182,9 +180,35 @@ function parseIntegerHeader(value: string | null): number | undefined {
 
 function parseRetryAfter(value: string | null, now: number): number | undefined {
   if (value === null) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.max(0, Number(value) * 1_000);
+  if (/^\d+(?:\.\d+)?$/.test(value.trim())) return Math.max(0, Number(value) * 1_000);
   const date = Date.parse(value);
   return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** Whether a 429 body says "too many active tasks" - which never clears by waiting a moment. */
+function bodySaysConcurrencyLimit(text: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const record = asRecord(parsed);
+  if (!record) return false;
+  const error = asRecord(record.error);
+  const message =
+    typeof record.msg === "string"
+      ? record.msg
+      : typeof error?.message === "string"
+        ? error.message
+        : "";
+  return isConcurrencyLimit(record.code ?? error?.code, message);
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -208,16 +232,20 @@ function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void>
   });
 }
 
-function waitSettings(options: WaitForTaskOptions) {
-  const intervalMs = options.intervalMs ?? DEFAULT_WAIT_INTERVAL_MS;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
-  if (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 60_000) {
+function validateWaitOptions(options: WaitForTaskOptions): void {
+  const { intervalMs, timeoutMs } = options;
+  if (
+    intervalMs !== undefined &&
+    (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 60_000)
+  ) {
     throw new TypeError("intervalMs must be an integer between 100 and 60000");
   }
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 24 * 60 * 60_000) {
+  if (
+    timeoutMs !== undefined &&
+    (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 24 * 60 * 60_000)
+  ) {
     throw new TypeError("timeoutMs must be an integer between 1 and 86400000");
   }
-  return { intervalMs, timeoutMs };
 }
 
 function deadlineSignal(timeoutMs: number, parent: AbortSignal | undefined, reason: () => Error) {
@@ -225,7 +253,7 @@ function deadlineSignal(timeoutMs: number, parent: AbortSignal | undefined, reas
   const onAbort = () => controller.abort(parent?.reason);
   parent?.addEventListener("abort", onAbort, { once: true });
   if (parent?.aborted) onAbort();
-  const timer = setTimeout(() => controller.abort(reason()), timeoutMs);
+  const timer = setTimeout(() => controller.abort(reason()), Math.max(0, timeoutMs));
   return {
     signal: controller.signal,
     dispose() {
@@ -264,51 +292,14 @@ function waitForCallback(callback: () => void | Promise<void>, signal: AbortSign
   });
 }
 
-/**
- * Turns `waitSeconds` into `?wait=N` and works out how long this call's local timeout needs to be.
- *
- * The contract requires the server to clamp anything over 60 down to 60 and to ignore - rather than
- * reject - any value that is not a positive integer, on the stated grounds that a typo in an
- * optimisation parameter should not fail a generation that would otherwise have succeeded. So
- * nothing is clamped or normalised here; only negatives are refused, being an unambiguous caller
- * error rather than a platform ceiling that may later be relaxed.
- *
- * The local timeout keeps 10 seconds of headroom for task creation itself and the round trip.
- */
-function waitQuery(waitSeconds: number | undefined): { suffix: string; timeoutMs?: number } {
-  if (waitSeconds === undefined) return { suffix: "" };
-  if (!Number.isFinite(waitSeconds) || waitSeconds < 0) {
-    throw new TypeError("waitSeconds must not be negative");
-  }
-  return {
-    suffix: `?wait=${encodeURIComponent(String(waitSeconds))}`,
-    timeoutMs: Math.max(DEFAULT_TIMEOUT_MS, Math.ceil(waitSeconds * 1000) + 10_000),
-  };
+/** Errors worth another poll inside the same wait: network, 429 rate limit, 5xx. */
+function isTransientPollError(error: unknown): boolean {
+  if (error instanceof SparkRayWaitTimeoutError) return false;
+  if (error instanceof SparkRayTransportError) return true;
+  if (error instanceof SparkRayConcurrencyLimitError) return false;
+  return error instanceof SparkRayApiError && (error.status === 429 || error.status >= 500);
 }
 
-/**
- * Turns `retentionSeconds` into `X-SparkRay-Retention`.
- *
- * The contract requires the server to clamp negatives, non-integers and over-the-limit values
- * rather than error on them - a header meant only to be more conservative should not fail an entire
- * generation. That obligation is the server's; what is caught here is a local caller passing the
- * wrong type. The ceiling is not enforced locally, because only the server knows the platform
- * limit and copying it into the client buries a constant that will expire; anything over it is
- * clamped server-side, and the effective value is read back from `TaskRecord.retention`.
- */
-function retentionHeaders(
-  retentionSeconds: number | undefined,
-): Record<string, string> | undefined {
-  if (retentionSeconds === undefined) return undefined;
-  if (!Number.isSafeInteger(retentionSeconds) || retentionSeconds < 0) {
-    throw new TypeError("retentionSeconds must be a non-negative integer number of seconds");
-  }
-  return { "X-SparkRay-Retention": String(retentionSeconds) };
-}
-
-/* The extensions listed in the error are derived from the mapping rather than written by hand: it
-   used to hard-code five image extensions while the mapping had long accepted mp4, webm, mp3 and
-   wav, so somebody uploading a .mov read "images only" and concluded the platform takes no video. */
 const SUPPORTED_UPLOAD_EXTENSIONS = Object.keys(CONTENT_TYPES_BY_EXTENSION)
   .map((extension) => extension.slice(1))
   .join(", ");
@@ -325,27 +316,57 @@ function inferContentType(filePath: string): UploadContentType {
   return contentType;
 }
 
+/** Model IDs contain `/` and are sent as path segments, each one encoded on its own. */
+function modelPath(model: string): string {
+  return requireIdentifier(model, "model")
+    .split("/")
+    .filter((segment) => segment !== "")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+function requirePositiveDecimal(value: string, label: string): string {
+  const nanos = parseUsdNanos(value);
+  if (typeof value !== "string" || nanos === undefined || nanos <= 0n) {
+    throw new TypeError(`${label} must be a positive decimal USD string`);
+  }
+  return value;
+}
+
+function taskBody(payload: CreateTaskInput): Record<string, unknown> {
+  const webhookUrl = payload.webhookUrl ?? payload.callBackUrl;
+  return {
+    model: requireIdentifier(payload.model, "model"),
+    input: payload.input ?? {},
+    ...(webhookUrl === undefined ? {} : { webhookUrl }),
+    ...(payload.expectedCost === undefined
+      ? {}
+      : { expectedCost: requirePositiveDecimal(payload.expectedCost, "expectedCost") }),
+  };
+}
+
 export class SparkRayClient {
   private readonly apiKey: string | undefined;
-  private readonly apiBaseUrl: string;
-  private readonly serviceBaseUrl: string;
+  private readonly origin: string;
+  private readonly serviceOrigin: string;
   private readonly timeoutMs: number;
   private readonly uploadTimeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly maxRetryDelayMs: number;
+  private readonly maxRetryAfterMs: number;
   private readonly transport: typeof fetch;
   /** Whether requests go through the runtime's own fetch, the one that may ignore a proxy. */
   private readonly platformFetch: boolean;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
+  private readonly generateIdempotencyKey: () => string;
   private readonly onResponse: SparkRayClientOptions["onResponse"];
 
   /**
-   * The asset library the key reaches — personal, or the team's shared library for a team key: save
-   * files once and reference them as `sparkray://a/<id>` in any media field of model inputs sent with
-   * keys of the same workspace, until they are deleted.
+   * The asset library the key reaches: save files once and reference them as `sparkray://a/<id>`
+   * in model inputs until they are deleted.
    */
   readonly assets: SparkRayAssets;
 
@@ -353,24 +374,26 @@ export class SparkRayClient {
     this.onResponse = options.onResponse;
     const configuredKey = options.apiKey ?? process.env.SPARKRAY_API_KEY;
     this.apiKey = configuredKey?.trim() || undefined;
-    this.apiBaseUrl = normalizeBaseUrl(
+    this.origin = normalizeOrigin(
       options.apiBaseUrl ?? process.env.SPARKRAY_API_BASE_URL ?? DEFAULT_API_BASE_URL,
       "apiBaseUrl",
     );
-    this.serviceBaseUrl = normalizeBaseUrl(
-      options.serviceBaseUrl ?? process.env.SPARKRAY_SERVICE_BASE_URL ?? DEFAULT_SERVICE_BASE_URL,
+    this.serviceOrigin = normalizeOrigin(
+      options.serviceBaseUrl ?? process.env.SPARKRAY_SERVICE_BASE_URL ?? this.origin,
       "serviceBaseUrl",
     );
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.uploadTimeoutMs = options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
-    this.maxRetries = options.maxRetries ?? 2;
-    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
-    this.maxRetryDelayMs = options.maxRetryDelayMs ?? 30_000;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    this.maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+    this.maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
     this.transport = options.fetch ?? globalThis.fetch;
     this.platformFetch = this.transport === globalThis.fetch;
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
     this.sleep = options.sleep ?? defaultSleep;
+    this.generateIdempotencyKey = options.generateIdempotencyKey ?? randomUUID;
 
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 120_000) {
       throw new TypeError("timeoutMs must be an integer between 1 and 120000");
@@ -391,24 +414,28 @@ export class SparkRayClient {
     if (!Number.isInteger(this.maxRetryDelayMs) || this.maxRetryDelayMs < this.retryBaseDelayMs) {
       throw new TypeError("maxRetryDelayMs must be an integer no smaller than retryBaseDelayMs");
     }
+    if (!Number.isInteger(this.maxRetryAfterMs) || this.maxRetryAfterMs < 0) {
+      throw new TypeError("maxRetryAfterMs must be a non-negative integer");
+    }
     if (typeof this.transport !== "function")
       throw new TypeError("a fetch implementation is required");
     this.assets = new SparkRayAssets({
-      request: (method, path, configuration) => this.apiRequest(method, path, configuration),
+      request: (method, path, configuration) =>
+        this.apiRequest(method, path, {
+          ...configuration,
+          surface: "job",
+          capability: method === "GET" ? "read_assets" : "manage_assets",
+        }),
       uploadFile: (filePath, options) => this.uploadFile(filePath, options),
+      generateIdempotencyKey: () => this.generateIdempotencyKey(),
     });
   }
 
+  /* -------------------------------------------------------------------------- service status */
+
   /**
-   * Liveness on the public surface: `/healthz` decides, and a 404 from `/readyz` means "this
-   * deployment does not have that probe".
-   *
-   * A readiness check exposes the state of the database and Redis, so by design the server
-   * registers `/readyz` only in the admin process; the public-facing process never registers it at
-   * all. Treating that 404 as "not ready" makes `operational` permanently false on the production
-   * domain - and this is the first command the README recommends, as well as the only one that
-   * needs no key and costs nothing, so it carries the whole burden of demonstrating that the
-   * platform is alive. Genuine unreadiness is still caught: `/readyz` then answers 503, not 404.
+   * Liveness without a key: `/healthz` decides, and a 404 from `/readyz` means "this deployment
+   * does not have that probe" rather than "not ready". Genuine unreadiness answers 503.
    */
   async getStatus(options: RequestOptions = {}): Promise<ServiceStatus> {
     const [health, readiness] = await Promise.all([
@@ -423,6 +450,21 @@ export class SparkRayClient {
     };
   }
 
+  /* ---------------------------------------------------------------------------------- models */
+
+  /**
+   * `GET /v1/models`: model IDs only, no prices. Needs no key capability, costs nothing and
+   * changes nothing - the recommended connectivity check for a new key.
+   */
+  listModelIds(options: RequestOptions = {}): Promise<ModelIdList> {
+    return this.apiRequest<ModelIdList>("GET", "/models", {
+      surface: "unified",
+      retryable: true,
+      signal: options.signal,
+    });
+  }
+
+  /** `GET /api/v1/models`: the catalog with prices. */
   listModels(options: ListModelsOptions = {}): Promise<ModelList> {
     const query = new URLSearchParams();
     if (options.modality !== undefined) query.set("modality", options.modality);
@@ -435,190 +477,382 @@ export class SparkRayClient {
       query.set("includeExamples", options.includeExamples ? "1" : "0");
     const suffix = query.size === 0 ? "" : `?${query.toString()}`;
     return this.apiRequest<ModelList>("GET", `/models${suffix}`, {
+      surface: "job",
       retryable: true,
       signal: options.signal,
     });
   }
 
+  /** `GET /api/v1/models/{model}`: one model's schema and pricing detail. */
   getModel(model: string, options: RequestOptions = {}): Promise<ApiModel> {
-    const value = encodeURIComponent(requireIdentifier(model, "model"));
-    return this.apiRequest<ApiModel>("GET", `/models/${value}`, {
+    return this.apiRequest<ApiModel>("GET", `/models/${modelPath(model)}`, {
+      surface: "job",
       retryable: true,
       signal: options.signal,
     });
   }
 
+  /* --------------------------------------------------------------------------------- account */
+
+  /** Balance in USD (`balance` equals `available`). Needs `read_balance`. */
   getBalance(options: RequestOptions = {}): Promise<Balance> {
     return this.apiRequest<Balance>("GET", "/chat/credit", {
+      surface: "job",
       retryable: true,
       signal: options.signal,
+      capability: "read_balance",
     });
   }
 
+  /** Spend and calls per day, model, origin and key. Defaults to the last 30 days. Needs `read_usage`. */
   getUsage(options: UsageOptions = {}): Promise<UsageReport> {
     const query = new URLSearchParams();
-    if (options.from !== undefined) query.set("from", options.from);
-    if (options.to !== undefined) query.set("to", options.to);
-    return this.apiRequest<UsageReport>("GET", `/usage${query.size ? `?${query}` : ""}`, {
-      retryable: true,
-      signal: options.signal,
-    });
-  }
-
-  listTasks(options: ListTasksOptions = {}): Promise<TaskList> {
-    const query = new URLSearchParams();
-    for (const field of ["from", "to", "state", "model", "limit", "cursor"] as const) {
-      if (options[field] !== undefined) query.set(field, String(options[field]));
+    for (const field of ["from", "to", "model", "state", "origin"] as const) {
+      const value = options[field];
+      if (value !== undefined) query.set(field, value);
     }
-    return this.apiRequest<TaskList>("GET", `/jobs${query.size ? `?${query}` : ""}`, {
+    return this.apiRequest<UsageReport>("GET", `/usage${query.size ? `?${query}` : ""}`, {
+      surface: "job",
       retryable: true,
       signal: options.signal,
+      capability: "read_usage",
     });
   }
 
-  getTask(taskId: string, options: RequestOptions = {}): Promise<TaskRecord> {
-    const query = new URLSearchParams({ taskId: requireIdentifier(taskId, "taskId") });
-    return this.apiRequest<TaskRecord>("GET", `/jobs/recordInfo?${query.toString()}`, {
+  /* ----------------------------------------------------------------------------------- tasks */
+
+  /** One page of the tasks this key created, newest first (`GET /v1/tasks`). Needs `read_tasks`. */
+  async listTasks(options: ListTasksOptions = {}): Promise<TaskList> {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) {
+      if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 100) {
+        throw new TypeError("limit must be an integer between 1 and 100");
+      }
+      query.set("limit", String(options.limit));
+    }
+    if (options.cursor !== undefined && options.cursor !== "") query.set("cursor", options.cursor);
+    if (options.state !== undefined) {
+      const states: readonly string[] =
+        typeof options.state === "string" ? [options.state] : options.state;
+      if (states.length > 0) query.set("state", states.join(","));
+    }
+    if (options.model !== undefined) {
+      const models: readonly string[] =
+        typeof options.model === "string" ? [options.model] : options.model;
+      for (const model of models) query.append("model", model);
+    }
+    for (const field of ["from", "to", "id", "q"] as const) {
+      const value = options[field];
+      if (value !== undefined) query.set(field, value);
+    }
+    const raw = await this.apiRequest<unknown>("GET", `/tasks${query.size ? `?${query}` : ""}`, {
+      surface: "unified",
       retryable: true,
       signal: options.signal,
+      capability: "read_tasks",
     });
+    return normalizeTaskList(raw);
   }
 
-  quoteTask(payload: CreateTaskInput, options: RequestOptions = {}): Promise<TaskQuote> {
+  /**
+   * Every matching task, page by page, following `nextCursor`. `limit` sets the page size, not the
+   * total; stop iterating to stop fetching. A cursor that repeats is refused rather than looped on.
+   */
+  async *listAllTasks(options: ListTasksOptions = {}): AsyncGenerator<TaskRecord, void, undefined> {
+    const seen = new Set<string>();
+    let cursor = options.cursor;
+    for (;;) {
+      const page = await this.listTasks({ ...options, cursor });
+      yield* page.items;
+      const next = page.nextCursor;
+      if (!page.hasMore || !next) return;
+      if (seen.has(next)) throw new TypeError("task listing returned a cursor it had already returned");
+      seen.add(next);
+      cursor = next;
+    }
+  }
+
+  /** One task (`GET /v1/tasks/{id}`). Another key's task answers 404. Needs `read_tasks`. */
+  async getTask(taskId: string, options: RequestOptions = {}): Promise<TaskRecord> {
+    const id = encodeURIComponent(requireIdentifier(taskId, "taskId"));
+    const raw = await this.apiRequest<unknown>("GET", `/tasks/${id}`, {
+      surface: "unified",
+      retryable: true,
+      signal: options.signal,
+      capability: "read_tasks",
+    });
+    return normalizeTaskRecord(raw);
+  }
+
+  /**
+   * A free, read-only price estimate. It reserves nothing, creates nothing and is not a locked
+   * price. Pass the result to {@link evaluateQuote}, or use {@link run} / {@link createGuardedTask},
+   * which do that for you. A 503 raises `SparkRayPricingUnavailableError`.
+   */
+  quoteTask(payload: QuoteTaskInput, options: RequestOptions = {}): Promise<TaskQuote> {
     return this.apiRequest<TaskQuote>("POST", "/jobs/quote", {
-      body: {
-        model: payload.model,
-        input: payload.input,
-        ...(payload.callBackUrl === undefined ? {} : { callBackUrl: payload.callBackUrl }),
-      },
+      surface: "job",
+      body: { model: requireIdentifier(payload.model, "model"), input: payload.input ?? {} },
       retryable: true,
       signal: options.signal,
-    });
-  }
-
-  createTask(payload: CreateTaskInput, options: CreateTaskOptions = {}): Promise<CreateTaskResult> {
-    const idempotency = this.idempotencyHeaders(options.idempotencyKey);
-    const retention = retentionHeaders(options.retentionSeconds);
-    const headers =
-      idempotency === undefined && retention === undefined
-        ? undefined
-        : { ...idempotency, ...retention };
-    const wait = waitQuery(options.waitSeconds);
-    return this.apiRequest<CreateTaskResult>("POST", `/jobs/createTask${wait.suffix}`, {
-      body: payload,
-      headers,
-      // Only the idempotency key decides retryability: a retention header does not make a resend
-      // safe.
-      retryable: idempotency !== undefined,
-      signal: options.signal,
-      // The local timeout has to accommodate the server-side wait, or this call is cut off locally
-      // while the server is still waiting - which looks like the parameter doing nothing when the
-      // real cause is two timeouts colliding.
-      ...(wait.timeoutMs === undefined ? {} : { timeoutMs: wait.timeoutMs }),
+      capability: "run_models",
+      quote: true,
     });
   }
 
   /**
-   * Destroys the content of a terminal task: the output objects, the result payload, and the text in
-   * the prompt and input.
+   * Create a task (`POST /v1/tasks`). **Paid.** No quote is taken here: prefer {@link run} or
+   * {@link createGuardedTask}, which quote first and fail closed.
    *
-   * What is destroyed is content, not the record of spending - the ledger entries, the amount
-   * charged, the model identifier, the state, the timestamps and the request_id all stay put. It is
-   * idempotent: calling it again after a purge still answers 200. A running task is cancelled first.
+   * An `Idempotency-Key` is always sent - generated when not given - and reused for every
+   * automatic retry, so a lost response never creates a second task. The key is returned on the
+   * result.
    */
-  purgeTask(taskId: string, options: RequestOptions = {}): Promise<PurgeTaskResult> {
-    return this.apiRequest<PurgeTaskResult>("POST", "/jobs/purge", {
-      body: { taskId: requireIdentifier(taskId, "taskId") },
-      // The server explicitly guarantees idempotency, so a transport-level retry is safe: a
-      // duplicate arrival returns the same record.
+  async createTask(payload: CreateTaskInput, options: CreateTaskOptions = {}): Promise<CreatedTask> {
+    const body = taskBody(payload);
+    const idempotencyKey = this.idempotencyKey(options.idempotencyKey);
+    const result = await this.apiCall<unknown>("POST", "/tasks", {
+      surface: "unified",
+      body,
+      headers: { "Idempotency-Key": idempotencyKey },
       retryable: true,
       signal: options.signal,
+      capability: "run_models",
+    });
+    return normalizeCreatedTask(result.data, {
+      idempotencyKey,
+      requestId: result.requestId,
+      model: body.model as string,
     });
   }
 
-  retryTask(taskId: string, options: BillableRequestOptions = {}): Promise<RetryTaskResult> {
-    const headers = this.idempotencyHeaders(options.idempotencyKey);
-    return this.apiRequest<RetryTaskResult>("POST", "/jobs/retry", {
-      body: { taskId: requireIdentifier(taskId, "taskId") },
-      headers,
-      retryable: headers !== undefined,
+  /**
+   * Quote, check, then create - the spend guard:
+   *
+   * 1. Quote (free). A failed quote, including a 503, blocks the spend.
+   * 2. Fail closed when the quote has no usable `amountUsd` (`SparkRayQuoteUnusableError`).
+   * 3. Refuse when the worst case is above `maxCostUsd` (`SparkRayBudgetExceededError`).
+   * 4. Ask `confirm`, when given; only a literal `true` continues (`SparkRaySpendDeclinedError`).
+   * 5. Create with `expectedCost` set to the quoted amount exactly. If the server would reserve
+   *    more, it refuses with `SparkRayPriceChangedError` and nothing is resubmitted.
+   */
+  async createGuardedTask(
+    payload: Omit<CreateTaskInput, "expectedCost">,
+    options: CreateGuardedTaskOptions = {},
+  ): Promise<GuardedTask> {
+    const maxCostUsd = normalizeMaxCost(options.maxCostUsd);
+    const quote = await this.quoteTask(
+      { model: payload.model, input: payload.input },
+      { signal: options.signal },
+    );
+    const check = evaluateQuote(quote, maxCostUsd === undefined ? {} : { maxCostUsd });
+    if (options.confirm) {
+      let approved: unknown;
+      try {
+        approved = await options.confirm({ quote, check });
+      } catch (error) {
+        throw Object.assign(new SparkRaySpendDeclinedError(quote), { cause: error });
+      }
+      if (approved !== true) throw new SparkRaySpendDeclinedError(quote);
+    }
+    const task = await this.createTask(
+      { ...payload, expectedCost: check.amountUsd },
+      {
+        ...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
+        signal: options.signal,
+      },
+    );
+    return { task, quote, check };
+  }
+
+  /**
+   * Retry a failed task as a NEW paid task from its retained request (`POST /api/v1/jobs/retry`).
+   * An `Idempotency-Key` is always sent and reused across automatic retries.
+   */
+  async retryTask(taskId: string, options: RetryTaskOptions = {}): Promise<CreatedTask> {
+    const idempotencyKey = this.idempotencyKey(options.idempotencyKey, 200);
+    const result = await this.apiCall<unknown>("POST", "/jobs/retry", {
+      surface: "job",
+      body: {
+        taskId: requireIdentifier(taskId, "taskId"),
+        ...(options.expectedCost === undefined
+          ? {}
+          : { expectedCost: requirePositiveDecimal(options.expectedCost, "expectedCost") }),
+      },
+      headers: { "Idempotency-Key": idempotencyKey },
+      retryable: true,
       signal: options.signal,
+      capability: "run_models",
+    });
+    return normalizeCreatedTask(result.data, { idempotencyKey, requestId: result.requestId });
+  }
+
+  /**
+   * Permanently remove a settled task's inputs and outputs (`DELETE /v1/tasks/{id}/content`).
+   * Billing records stay. Idempotent. This is not cancel - there is no cancel. A task that is
+   * queued, running, being verified or not yet settled answers 409. Needs `purge_tasks`.
+   */
+  purgeTask(taskId: string, options: RequestOptions = {}): Promise<PurgeTaskResult> {
+    const id = encodeURIComponent(requireIdentifier(taskId, "taskId"));
+    return this.apiRequest<PurgeTaskResult>("DELETE", `/tasks/${id}/content`, {
+      surface: "unified",
+      retryable: true,
+      signal: options.signal,
+      capability: "purge_tasks",
     });
   }
 
+  /**
+   * Poll `GET /v1/tasks/{id}` until the task is terminal. Starts at 2 s and backs off to 5 s.
+   * The default timeout is the task's `deadlineAt` plus 60 s. Network, 429 and 5xx poll errors are
+   * retried inside the same timeout. On timeout, `SparkRayWaitTimeoutError` carries the task ID:
+   * the task keeps running and is billed normally - resume polling, never resubmit.
+   *
+   * A task with `errorCode: "review_pending"` is being verified; it is not a failure and is
+   * polled like any other running task.
+   */
   async waitForTask(taskId: string, options: WaitForTaskOptions = {}): Promise<TaskRecord> {
     const id = requireIdentifier(taskId, "taskId");
-    const { intervalMs, timeoutMs } = waitSettings(options);
+    validateWaitOptions(options);
     const startedAt = this.now();
+    let limit = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+    let derived = options.timeoutMs !== undefined;
     let lastTask: TaskRecord | undefined;
     let attempt = 0;
-    const deadline = deadlineSignal(
-      timeoutMs,
-      options.signal,
-      () => new SparkRayWaitTimeoutError(id, timeoutMs, lastTask),
-    );
-    try {
-      while (this.now() - startedAt < timeoutMs) {
-        lastTask = await this.getTask(id, { signal: deadline.signal });
-        if (options.onUpdate) {
-          const task = lastTask;
-          await waitForCallback(() => options.onUpdate!(task), deadline.signal);
+    for (;;) {
+      const remaining = limit - (this.now() - startedAt);
+      if (remaining <= 0) throw new SparkRayWaitTimeoutError(id, limit, lastTask);
+      const deadline = deadlineSignal(
+        remaining,
+        options.signal,
+        () => new SparkRayWaitTimeoutError(id, limit, lastTask),
+      );
+      try {
+        let fresh: TaskRecord | undefined;
+        try {
+          fresh = await this.getTask(id, { signal: deadline.signal });
+        } catch (error) {
+          if (deadline.signal.aborted) throw abortError(deadline.signal);
+          if (!isTransientPollError(error)) throw error;
         }
-        deadline.signal.throwIfAborted();
-        const pending =
-          lastTask.state === "succeeded" &&
-          lastTask.output?.assets?.some((asset) => asset.pending && !asset.unavailable);
-        if (TERMINAL_STATES.has(lastTask.state) && !pending) return lastTask;
-        const remaining = timeoutMs - (this.now() - startedAt);
-        if (remaining <= 0) break;
+        if (fresh) {
+          lastTask = fresh;
+          if (!derived) {
+            derived = true;
+            const deadlineAt = fresh.deadlineAt ? Date.parse(fresh.deadlineAt) : Number.NaN;
+            if (!Number.isNaN(deadlineAt)) limit = deadlineAt + DEFAULT_WAIT_GRACE_MS - startedAt;
+          }
+          if (options.onUpdate) {
+            const task = fresh;
+            await waitForCallback(() => options.onUpdate!(task), deadline.signal);
+          }
+          deadline.signal.throwIfAborted();
+          if (isTerminal(fresh)) {
+            if (options.throwOnFailure && fresh.state !== "succeeded") {
+              throw new SparkRayTaskFailedError(fresh);
+            }
+            return fresh;
+          }
+        }
+        const left = limit - (this.now() - startedAt);
+        if (left <= 0) throw new SparkRayWaitTimeoutError(id, limit, lastTask);
         const delay =
-          options.intervalMs === undefined
-            ? Math.min(
-                10_000,
-                Math.round(intervalMs * 1.5 ** Math.min(attempt++, 5) * (1 + this.random() * 0.2)),
-              )
-            : intervalMs;
-        await this.sleep(Math.min(delay, remaining), deadline.signal);
+          options.intervalMs ??
+          Math.min(
+            MAX_DEFAULT_WAIT_INTERVAL_MS,
+            Math.round(DEFAULT_WAIT_INTERVAL_MS * 1.5 ** attempt * (1 + this.random() * 0.2)),
+          );
+        attempt += 1;
+        await this.sleep(Math.min(delay, left), deadline.signal);
+      } finally {
+        deadline.dispose();
       }
-      throw new SparkRayWaitTimeoutError(id, timeoutMs, lastTask);
-    } finally {
-      deadline.dispose();
     }
   }
 
-  async run(payload: CreateTaskInput, options: RunTaskOptions = {}): Promise<TaskRecord> {
-    const { timeoutMs } = waitSettings(options);
+  /**
+   * Quote → check → create → wait, in one call. **Paid.** Always guarded (see
+   * {@link createGuardedTask}); pass `maxCostUsd` to set a ceiling and `confirm` to ask a human.
+   * Resolves with the succeeded task; `failed` / `expired` / `canceled` raise
+   * `SparkRayTaskFailedError`, and a local timeout raises `SparkRayWaitTimeoutError` with the ID.
+   */
+  async run(payload: Omit<CreateTaskInput, "expectedCost">, options: RunTaskOptions = {}): Promise<TaskRecord> {
+    validateWaitOptions(options);
     const startedAt = this.now();
-    let accepted: CreateTaskResult | undefined;
-    const deadline = deadlineSignal(timeoutMs, options.signal, () =>
-      accepted
-        ? new SparkRayWaitTimeoutError(accepted.taskId, timeoutMs)
-        : new SparkRayTimeoutError(timeoutMs),
-    );
-    try {
-      accepted = await this.createTask(payload, {
-        idempotencyKey: options.idempotencyKey,
-        ...(options.retentionSeconds === undefined
-          ? {}
-          : { retentionSeconds: options.retentionSeconds }),
-        signal: deadline.signal,
-      });
-      if (options.onAccepted) {
-        const task = accepted;
-        await waitForCallback(() => options.onAccepted!(task), deadline.signal);
+    const { task } = await this.createGuardedTask(payload, {
+      ...(options.maxCostUsd === undefined ? {} : { maxCostUsd: options.maxCostUsd }),
+      ...(options.confirm === undefined ? {} : { confirm: options.confirm }),
+      ...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
+      signal: options.signal,
+    });
+    if (options.onAccepted) {
+      const accepted = task;
+      const guard = deadlineSignal(
+        options.timeoutMs === undefined ? DEFAULT_WAIT_TIMEOUT_MS : options.timeoutMs - (this.now() - startedAt),
+        options.signal,
+        () => new SparkRayWaitTimeoutError(accepted.taskId, options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+      );
+      try {
+        await waitForCallback(() => options.onAccepted!(accepted), guard.signal);
+      } finally {
+        guard.dispose();
       }
-      deadline.signal.throwIfAborted();
-      const remaining = timeoutMs - (this.now() - startedAt);
-      if (remaining <= 0) throw new SparkRayWaitTimeoutError(accepted.taskId, timeoutMs);
-      return await this.waitForTask(accepted.taskId, {
-        ...options,
-        timeoutMs: remaining,
-        signal: deadline.signal,
-      });
-    } finally {
-      deadline.dispose();
     }
+    let timeoutMs: number | undefined;
+    if (options.timeoutMs !== undefined) {
+      timeoutMs = options.timeoutMs - (this.now() - startedAt);
+      if (timeoutMs <= 0) throw new SparkRayWaitTimeoutError(task.taskId, options.timeoutMs);
+    }
+    return await this.waitForTask(task.taskId, {
+      ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(options.onUpdate === undefined ? {} : { onUpdate: options.onUpdate }),
+      signal: options.signal,
+      throwOnFailure: true,
+    });
   }
+
+  /* ------------------------------------------------------------------------------- streaming */
+
+  /**
+   * Stream a text model (`POST /api/v1/jobs/stream`). **Paid, never retried** - a retry would be a
+   * second paid request. Errors before the stream starts raise the usual typed API errors; an
+   * `error` inside the stream raises `SparkRayStreamError`; an end without `[DONE]` raises
+   * `SparkRayStreamInterruptedError` with the partial text and task ID.
+   */
+  async streamTask(payload: StreamTaskInput, options: StreamTaskOptions = {}): Promise<TaskStream> {
+    const key = this.requireKey();
+    const path = "/api/v1/jobs/stream";
+    const idempotencyKey =
+      options.idempotencyKey === undefined ? undefined : this.idempotencyKey(options.idempotencyKey);
+    return await openTaskStream({
+      url: `${this.origin}${path}`,
+      headers: {
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+        "User-Agent": `SparkRay-Devkit/${SDK_VERSION}`,
+        ...(idempotencyKey === undefined ? {} : { "Idempotency-Key": idempotencyKey }),
+      },
+      body: JSON.stringify({ model: requireIdentifier(payload.model, "model"), input: payload.input ?? {} }),
+      transport: this.transport,
+      timeoutMs: this.timeoutMs,
+      signal: options.signal,
+      toError: (response: Response, text: string) =>
+        this.errorFromResponse(response, text, {
+          surface: "job",
+          path,
+          method: "POST",
+          capability: "run_models",
+        }),
+      networkError: (cause: unknown) =>
+        new SparkRayTransportError(this.networkFailureMessage(), {
+          cause: cause instanceof Error ? cause : undefined,
+        }),
+    });
+  }
+
+  /* --------------------------------------------------------------------------------- uploads */
 
   createUploadUrl(
     contentType: UploadContentType,
@@ -626,42 +860,74 @@ export class SparkRayClient {
     options: RequestOptions = {},
   ): Promise<UploadTicket> {
     return this.apiRequest<UploadTicket>("POST", "/common/upload-url", {
+      surface: "job",
       body: { contentType, bytes },
       signal: options.signal,
+      capability: "run_models",
     });
   }
 
   commitUploadedFile(fileId: string, options: RequestOptions = {}): Promise<UploadedFile> {
     const id = encodeURIComponent(requireIdentifier(fileId, "fileId"));
     return this.apiRequest<UploadedFile>("POST", `/files/${id}/commit`, {
+      surface: "job",
       retryable: true,
       signal: options.signal,
+      capability: "run_models",
     });
   }
 
-  async uploadBytes(data: Uint8Array, options: UploadBytesOptions): Promise<UploadedFile> {
-    const ticket = await this.createUploadUrl(options.contentType, data.byteLength, options);
-    if (data.byteLength > ticket.maxBytes)
-      throw new SparkRayUploadError("file exceeds the upload ticket size limit", 413);
-    const { response } = await this.fetchWithRetry(
-      ticket.uploadUrl,
-      {
-        method: ticket.method,
-        headers: ticket.headers,
-        body: Uint8Array.from(data).buffer,
+  /**
+   * Import a remote file (`POST /api/v1/files/import`); returns the same shape as a commit.
+   * `url` must be a direct public HTTP(S) URL - a bare repository ID is not accepted. `token` is
+   * accepted only when the URL host is `huggingface.co` (it is used for that one download and not
+   * stored); a token with any other host is rejected.
+   */
+  importFile(input: ImportFileInput, options: RequestOptions = {}): Promise<UploadedFile> {
+    return this.apiRequest<UploadedFile>("POST", "/files/import", {
+      surface: "job",
+      body: {
+        url: requireIdentifier(input.url, "url"),
+        ...(input.token === undefined ? {} : { token: input.token }),
       },
-      false,
-      options.signal,
-      // Moving bytes uses the upload timeout, not the 30 seconds meant for one API call.
-      this.uploadTimeoutMs,
-    );
-    if (!response.ok) {
-      throw new SparkRayUploadError(
-        `presigned upload failed with HTTP ${response.status}`,
-        response.status,
-      );
+      signal: options.signal,
+      capability: "run_models",
+    });
+  }
+
+  /**
+   * Ticket → PUT the bytes with exactly the returned headers → commit. If the PUT itself fails on
+   * the network or with a 5xx, the whole ticket flow is restarted once.
+   */
+  async uploadBytes(data: Uint8Array, options: UploadBytesOptions): Promise<UploadedFile> {
+    for (let attempt = 0; ; attempt += 1) {
+      const ticket = await this.createUploadUrl(options.contentType, data.byteLength, options);
+      if (data.byteLength > ticket.maxBytes)
+        throw new SparkRayUploadError("file exceeds the upload ticket size limit", 413);
+      let response: Response;
+      try {
+        ({ response } = await this.fetchWithRetry(
+          ticket.uploadUrl,
+          { method: ticket.method, headers: ticket.headers, body: Uint8Array.from(data).buffer },
+          false,
+          options.signal,
+          this.uploadTimeoutMs,
+        ));
+      } catch (error) {
+        if (options.signal?.aborted || attempt >= 1 || !(error instanceof SparkRayTransportError)) {
+          throw error;
+        }
+        continue;
+      }
+      if (!response.ok) {
+        if (response.status >= 500 && attempt < 1) continue;
+        throw new SparkRayUploadError(
+          `presigned upload failed with HTTP ${response.status}`,
+          response.status,
+        );
+      }
+      return this.commitUploadedFile(ticket.fileId, options);
     }
-    return this.commitUploadedFile(ticket.fileId, options);
   }
 
   async uploadFile(filePath: string, options: UploadFileOptions = {}): Promise<UploadedFile> {
@@ -677,31 +943,50 @@ export class SparkRayClient {
     return this.uploadBytes(media.data, { contentType: media.contentType, signal: options.signal });
   }
 
+  /**
+   * A short-lived signed URL for one output file. Never persist it or print it into logs. A 410
+   * (`SparkRayGoneError`) means the output is no longer available. Needs `read_tasks`.
+   */
   createDownloadUrl(
     taskId: string,
     key?: string,
-    options: RequestOptions = {},
+    options: RequestOptions & { download?: boolean | undefined } = {},
   ): Promise<DownloadTicket> {
     return this.apiRequest<DownloadTicket>("POST", "/common/download-url", {
+      surface: "job",
       body: {
         taskId: requireIdentifier(taskId, "taskId"),
         ...(key === undefined ? {} : { key }),
+        ...(options.download === undefined ? {} : { download: options.download }),
       },
       signal: options.signal,
+      capability: "read_tasks",
     });
   }
 
-  private idempotencyHeaders(
-    idempotencyKey: string | undefined,
-  ): Record<string, string> | undefined {
-    if (idempotencyKey === undefined) return undefined;
-    return { "Idempotency-Key": requireIdentifier(idempotencyKey, "idempotencyKey") };
+  /* -------------------------------------------------------------------------------- internals */
+
+  private idempotencyKey(supplied: string | undefined, maxLength = 255): string {
+    const key =
+      supplied === undefined
+        ? this.generateIdempotencyKey()
+        : requireIdentifier(supplied, "idempotencyKey");
+    if (key.length > maxLength) {
+      throw new TypeError(`idempotencyKey must be at most ${maxLength} characters`);
+    }
+    return key;
+  }
+
+  private requireKey(): string {
+    if (!this.apiKey)
+      throw new TypeError("SPARKRAY_API_KEY is required for authenticated API operations");
+    return this.apiKey;
   }
 
   private async probe(path: ProbeResult["path"], signal?: AbortSignal): Promise<ProbeResult> {
     try {
       const { response, text } = await this.fetchWithRetry(
-        `${this.serviceBaseUrl}${path}`,
+        `${this.serviceOrigin}${path}`,
         { method: "GET", headers: { Accept: "application/json, text/plain;q=0.9" } },
         true,
         signal,
@@ -721,19 +1006,27 @@ export class SparkRayClient {
   }
 
   private async apiRequest<T>(
-    method: "GET" | "POST" | "PATCH" | "DELETE",
+    method: HttpMethod,
     path: string,
-    configuration: RequestConfiguration = {},
+    configuration: RequestConfiguration,
   ): Promise<T> {
-    if (!this.apiKey)
-      throw new TypeError("SPARKRAY_API_KEY is required for authenticated API operations");
+    return (await this.apiCall<T>(method, path, configuration)).data;
+  }
+
+  private async apiCall<T>(
+    method: HttpMethod,
+    path: string,
+    configuration: RequestConfiguration,
+  ): Promise<ApiResult<T>> {
+    const key = this.requireKey();
+    const fullPath = `${configuration.surface === "job" ? "/api/v1" : "/v1"}${path}`;
     const { response, text } = await this.fetchWithRetry(
-      `${this.apiBaseUrl}${path}`,
+      `${this.origin}${fullPath}`,
       {
         method,
         headers: {
           Accept: "application/json",
-          Authorization: `Bearer ${this.apiKey}`,
+          Authorization: `Bearer ${key}`,
           "User-Agent": `SparkRay-Devkit/${SDK_VERSION}`,
           ...(configuration.body === undefined ? {} : { "Content-Type": "application/json" }),
           ...configuration.headers,
@@ -744,79 +1037,166 @@ export class SparkRayClient {
       configuration.signal,
       configuration.timeoutMs,
     );
+    return this.parseResponse<T>(response, text, {
+      surface: configuration.surface,
+      path: fullPath,
+      method,
+      capability: configuration.capability,
+      quote: configuration.quote,
+    });
+  }
 
+  private parseResponse<T>(
+    response: Response,
+    text: string,
+    context: {
+      surface: Surface;
+      path: string;
+      method: string;
+      capability?: string | undefined;
+      quote?: boolean | undefined;
+    },
+  ): ApiResult<T> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
+      this.observe(response, context, undefined);
       throw notFromTheApi("API response was not valid JSON", response, text, this.proxyHint());
     }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const record = asRecord(parsed);
+    const headerRequestId =
+      response.headers.get("x-sparkray-request-id") ?? response.headers.get("x-request-id") ?? undefined;
+    const requestId =
+      typeof record?.request_id === "string" ? record.request_id : headerRequestId || undefined;
+    this.observe(response, context, requestId);
+    if (!record) {
       throw notFromTheApi("API response was not a JSON object", response, text, this.proxyHint());
     }
+    if (!response.ok || (context.surface === "job" && record.code !== 200)) {
+      throw this.errorFromRecord(response, record, text, { ...context, requestId });
+    }
+    if (context.surface === "job") {
+      if (!("data" in record)) {
+        throw new SparkRayApiError("successful API response omitted data", {
+          status: response.status,
+          code: 200,
+          ...(requestId === undefined ? {} : { requestId }),
+          dialect: "job",
+        });
+      }
+      return { data: record.data as T, requestId, status: response.status };
+    }
+    return { data: record as T, requestId, status: response.status };
+  }
 
-    const envelope = parsed as Partial<Envelope<T>>;
-    const code = typeof envelope.code === "number" ? envelope.code : undefined;
-    const requestId = typeof envelope.request_id === "string" ? envelope.request_id : undefined;
+  /** Turn a non-success response body (either dialect, or a foreign one) into a typed error. */
+  private errorFromResponse(
+    response: Response,
+    text: string,
+    context: { surface: Surface; path: string; method: string; capability?: string | undefined },
+  ): SparkRayApiError {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return notFromTheApi("API response was not valid JSON", response, text, this.proxyHint());
+    }
+    const record = asRecord(parsed);
+    if (!record) {
+      return notFromTheApi("API response was not a JSON object", response, text, this.proxyHint());
+    }
+    const headerRequestId =
+      response.headers.get("x-sparkray-request-id") ?? response.headers.get("x-request-id") ?? undefined;
+    const requestId =
+      typeof record.request_id === "string" ? record.request_id : headerRequestId || undefined;
+    return this.errorFromRecord(response, record, text, { ...context, requestId });
+  }
+
+  private errorFromRecord(
+    response: Response,
+    record: Record<string, unknown>,
+    text: string,
+    context: {
+      requestId: string | undefined;
+      capability?: string | undefined;
+      quote?: boolean | undefined;
+    },
+  ): SparkRayApiError {
+    const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), this.now());
+    const rateLimitLimit = parseIntegerHeader(response.headers.get("x-ratelimit-limit"));
+    const rateLimitRemaining = parseIntegerHeader(response.headers.get("x-ratelimit-remaining"));
+    const common = {
+      status: response.status,
+      ...(context.requestId === undefined ? {} : { requestId: context.requestId }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterSeconds: retryAfterMs / 1_000 }),
+      ...(rateLimitLimit === undefined ? {} : { rateLimitLimit }),
+      ...(rateLimitRemaining === undefined ? {} : { rateLimitRemaining }),
+      ...(context.capability === undefined ? {} : { capability: context.capability }),
+    };
+    const unified = asRecord(record.error);
+    if (unified && typeof unified.message === "string") {
+      return createApiError(
+        unified.message || `request failed with HTTP ${response.status}`,
+        {
+          ...common,
+          ...(typeof unified.code === "string" ? { code: unified.code } : {}),
+          ...(typeof unified.type === "string" ? { type: unified.type } : {}),
+          dialect: "unified",
+        },
+        { quote: context.quote },
+      );
+    }
+    const code = typeof record.code === "number" ? record.code : undefined;
+    /* Parsing is not the test; authorship is. An intermediary that speaks JSON gets this far with
+       a valid object that simply is not ours. */
+    if (code === undefined && typeof record.msg !== "string") {
+      return notFromTheApi(
+        "API response was not a SparkRay response",
+        response,
+        text,
+        this.proxyHint(),
+      );
+    }
+    const reason = failureReason(record.data);
+    return createApiError(
+      typeof record.msg === "string" && record.msg
+        ? record.msg
+        : `request failed with HTTP ${response.status}`,
+      {
+        ...common,
+        ...(code === undefined ? {} : { code }),
+        ...(reason === undefined ? {} : { reason }),
+        dialect: "job",
+      },
+      { quote: context.quote },
+    );
+  }
+
+  private observe(
+    response: Response,
+    context: { path: string; method: string },
+    requestId: string | undefined,
+  ): void {
+    if (!this.onResponse) return;
     const rateLimitLimit = parseIntegerHeader(response.headers.get("x-ratelimit-limit"));
     const rateLimitRemaining = parseIntegerHeader(response.headers.get("x-ratelimit-remaining"));
     try {
       void Promise.resolve(
-        this.onResponse?.({
-          method,
-          path,
+        this.onResponse({
+          method: context.method,
+          path: context.path,
           status: response.status,
           ...(requestId === undefined ? {} : { requestId }),
           ...(rateLimitLimit === undefined ? {} : { rateLimitLimit }),
           ...(rateLimitRemaining === undefined ? {} : { rateLimitRemaining }),
         }),
       ).catch(() => {
-        /* An asynchronous observability failure must not interrupt the business request either. */
+        /* An asynchronous observability failure must not interrupt the business request. */
       });
     } catch {
       /* Observability code must never hide an accepted task or trigger a duplicate call. */
     }
-    /* Parsing is not the test; authorship is. An intermediary that speaks JSON - Cloudflare does,
-       whenever the request asks for it - gets this far with a perfectly valid object that simply
-       is not ours. Without this line it falls through to the generic status message below, which
-       is the same dead end by a different route. Both markers are checked because an envelope
-       missing `code` yet carrying `msg` is a platform response worth reporting as written. This
-       sits after the observability hook so that a request stopped at the edge is still counted:
-       the status is exactly what would let a caller notice the pattern on their own. */
-    if (code === undefined && typeof envelope.msg !== "string") {
-      throw notFromTheApi(
-        "API response was not a SparkRay envelope",
-        response,
-        text,
-        this.proxyHint(),
-      );
-    }
-    if (!response.ok || code !== 200) {
-      const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), this.now());
-      const reason = failureReason(envelope.data);
-      throw new SparkRayApiError(
-        typeof envelope.msg === "string" && envelope.msg
-          ? envelope.msg
-          : `request failed with HTTP ${response.status}`,
-        {
-          status: response.status,
-          ...(code === undefined ? {} : { code }),
-          ...(requestId === undefined ? {} : { requestId }),
-          ...(retryAfterMs === undefined ? {} : { retryAfterSeconds: retryAfterMs / 1_000 }),
-          ...(rateLimitLimit === undefined ? {} : { rateLimitLimit }),
-          ...(rateLimitRemaining === undefined ? {} : { rateLimitRemaining }),
-          ...(reason === undefined ? {} : { reason }),
-        },
-      );
-    }
-    if (!("data" in envelope)) {
-      throw new SparkRayApiError("successful API response omitted data", {
-        status: response.status,
-        ...(code === undefined ? {} : { code }),
-        ...(requestId === undefined ? {} : { requestId }),
-      });
-    }
-    return envelope.data;
   }
 
   private async fetchWithRetry(
@@ -830,14 +1210,15 @@ export class SparkRayClient {
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       try {
         const result = await this.fetchAttempt(url, init, signal, timeoutMs);
-        const { response } = result;
+        const { response, text } = result;
         if (!retryable || !RETRYABLE_STATUSES.has(response.status) || attempt === this.maxRetries) {
           return result;
         }
+        // "Too many active tasks" clears only when a running task finishes: surface it at once.
+        if (response.status === 429 && bodySaysConcurrencyLimit(text)) return result;
         const retryAfter = parseRetryAfter(response.headers.get("retry-after"), this.now());
-        // When the waiting ceiling is too low, hand the server's error back rather than retrying
-        // early into the same rate-limit window.
-        if (retryAfter !== undefined && retryAfter > this.maxRetryDelayMs) return result;
+        // Never sleep longer than the Retry-After ceiling: hand the error back instead.
+        if (retryAfter !== undefined && retryAfter > this.maxRetryAfterMs) return result;
         await this.sleep(this.retryDelay(attempt, retryAfter), signal);
       } catch (error) {
         if (signal?.aborted) throw error;
@@ -901,6 +1282,7 @@ export class SparkRayClient {
     return hint === undefined ? "network request failed" : `network request failed. ${hint}`;
   }
 
+  /** Exponential backoff with jitter, capped; a server `Retry-After` is honored as given. */
   private retryDelay(attempt: number, retryAfter?: number): number {
     if (retryAfter !== undefined) return retryAfter;
     const exponential = this.retryBaseDelayMs * 2 ** attempt;
@@ -909,17 +1291,12 @@ export class SparkRayClient {
   }
 }
 
-/** Kept well under the envelope limit: a diagnostic, not a copy of whatever the edge served. */
+/** Kept well under the response limit: a diagnostic, not a copy of whatever the edge served. */
 const RETAINED_BODY_LIMIT = 512;
 
 /**
- * Build the error for a reply that was not written by the platform.
- *
- * The lead sentence is the one the reader can act on. A caller behind a blocking edge gets `403`
- * and used to be told only that the response was not valid JSON, which reads as "the API is
- * broken" and sends everyone - including the caller's own assistant - to debug an endpoint that
- * never received the request. What they actually need to know first is that the service is not
- * offered everywhere; the evidence for that claim comes after it, not before.
+ * Build the error for a reply that was not written by the platform. The lead sentence is the one
+ * the reader can act on: something between this client and the API answered instead.
  */
 function notFromTheApi(
   reason: string,
@@ -928,7 +1305,6 @@ function notFromTheApi(
   proxyHint?: string,
 ): SparkRayApiError {
   const described = describeForeignBody(text);
-  /* The stop goes outside the quote unless the quoted text brought its own. */
   const quoted = `${described}${/[.!?]"?$/.test(described) ? "" : "."}`;
   const sentences =
     response.status === 403
@@ -936,17 +1312,19 @@ function notFromTheApi(
           "Refused before reaching SparkRay (HTTP 403). The service is not offered in every" +
             " region: https://sparkray.ai/legal/terms.",
           `A proxy, gateway or CDN edge answered instead - ${quoted}`,
-          /* Last, because it is a reason the request took the route it did, not the refusal. */
           ...(proxyHint === undefined ? [] : [proxyHint]),
         ]
       : [
           `${reason} (HTTP ${response.status}): ${quoted}`,
-          "Every SparkRay response is a JSON envelope, so something between this client and the" +
+          "Every SparkRay response is JSON, so something between this client and the" +
             " API answered instead.",
         ];
   const body = text.trim().slice(0, RETAINED_BODY_LIMIT);
   return new SparkRayApiError(sentences.join(" "), {
     status: response.status,
+    dialect: "foreign",
     ...(body === "" ? {} : { responseBody: body }),
   });
 }
+
+export type { TaskStream };
