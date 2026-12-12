@@ -159,6 +159,18 @@ export async function openTaskStream(options: OpenTaskStreamOptions): Promise<Ta
   /* The idle timer runs only while waiting for bytes, never while the caller handles a chunk. */
   disarm();
   const reader = response.body.getReader();
+  /* A body need not honor the fetch signal, so every read also races the abort itself. */
+  let rejectAborted: (reason: unknown) => void = () => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    rejectAborted = reject;
+  });
+  aborted.catch(() => undefined);
+  const onAbort = (): void => {
+    rejectAborted(controller.signal.reason);
+    void reader.cancel(controller.signal.reason).catch(() => undefined);
+  };
+  if (controller.signal.aborted) onAbort();
+  else controller.signal.addEventListener("abort", onAbort, { once: true });
   const decoder = new TextDecoder();
   let text = "";
   let done = false;
@@ -169,6 +181,7 @@ export async function openTaskStream(options: OpenTaskStreamOptions): Promise<Ta
     if (closed) return;
     closed = true;
     release();
+    controller.signal.removeEventListener("abort", onAbort);
     await reader.cancel().catch(() => undefined);
   };
 
@@ -180,7 +193,7 @@ export async function openTaskStream(options: OpenTaskStreamOptions): Promise<Ta
         let read: ReadableStreamReadResult<Uint8Array>;
         try {
           arm();
-          read = await reader.read();
+          read = await Promise.race([reader.read(), aborted]);
           disarm();
         } catch (error) {
           disarm();
