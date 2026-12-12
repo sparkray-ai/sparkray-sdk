@@ -27,6 +27,9 @@ export interface OutputFile {
   unavailable?: boolean | undefined;
 }
 
+/** @deprecated Use {@link OutputFile}. */
+export type TaskOutputAsset = OutputFile;
+
 export interface TaskRetention {
   outputsExpireAt?: string | undefined;
   promptsExpireAt?: string | undefined;
@@ -86,6 +89,9 @@ export interface CreatedTask {
 export type CreateTaskResult = CreatedTask;
 /** @deprecated Use {@link CreatedTask}; a retry is a new task with `sourceTaskId` set. */
 export type RetryTaskResult = CreatedTask;
+
+/** @deprecated Use {@link TaskRecord}; list rows and single reads share one shape. */
+export type TaskListItem = TaskRecord;
 
 /** One page of tasks, newest first. */
 export interface TaskList {
