@@ -1493,3 +1493,39 @@ void test("no proxy hint when no proxy is configured, or only as an empty string
     });
   }
 });
+
+void test("a presigned PUT that fails with 5xx restarts the whole ticket flow once, then gives up", async () => {
+  const ticket = (id: string): Response =>
+    envelope({
+      fileId: id,
+      key: `sparkray://f/${id}`,
+      uploadUrl: `https://storage.example/upload/${id}`,
+      method: "PUT",
+      headers: {},
+      expiresAt: "2026-12-01T00:10:00Z",
+      maxBytes: 10,
+    });
+  const committed = envelope({
+    fileId: "fil_b",
+    status: "ready",
+    bytes: 1,
+    contentType: "image/png",
+    sha256: "c".repeat(64),
+    uri: "sparkray://f/fil_b",
+    expiresAt: "2026-12-02T00:00:00Z",
+  });
+  const recovered = scriptedFetch([ticket("fil_a"), new Response("busy", { status: 503 }), ticket("fil_b"), new Response(null, { status: 200 }), committed]);
+  const uploaded = await clientWith(recovered.fetch).uploadBytes(Uint8Array.from([1]), { contentType: "image/png" });
+  assert.equal(uploaded.uri, "sparkray://f/fil_b");
+  assert.deepEqual(
+    recovered.calls.map((call) => call.url.replace("http://127.0.0.1:4010", "")),
+    ["/api/v1/common/upload-url", "https://storage.example/upload/fil_a", "/api/v1/common/upload-url", "https://storage.example/upload/fil_b", "/api/v1/files/fil_b/commit"],
+  );
+
+  const failing = scriptedFetch([ticket("fil_c"), new Response("busy", { status: 503 }), ticket("fil_d"), new Response("busy", { status: 503 })]);
+  await assert.rejects(
+    clientWith(failing.fetch).uploadBytes(Uint8Array.from([1]), { contentType: "image/png" }),
+    (error: unknown) => error instanceof SparkRayUploadError && error.status === 503,
+  );
+  assert.equal(failing.calls.length, 4);
+});
