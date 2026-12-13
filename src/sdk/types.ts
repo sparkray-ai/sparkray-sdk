@@ -1,4 +1,4 @@
-/* The SDK's own types, written against CONTRACT.md. They are deliberately independent of the
+/* The SDK's own types, written against the API contract. They are deliberately independent of the
    generated OpenAPI types (`@sparkray/sdk/openapi`) so that the SDK presents one normalized model
    whichever surface answered; tests check the two agree where they overlap. Money is always a
    decimal USD string. */
