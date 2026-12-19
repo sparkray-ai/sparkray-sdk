@@ -248,6 +248,9 @@ header values you read yourself. Both are also available from `@sparkray/sdk/web
 | `uploadFile(path)`, `uploadBytes`, `uploadBase64` | Temporary upload; use the returned `uri` (`sparkray://f/…`) in `input` | No |
 | `importFile({ url })` | Import a file from a direct public URL | No |
 | `createDownloadUrl(taskId, key)` | Fresh short-lived link for one output | No |
+| `getAssetsUsage()` / `listAssetEntities({ kind: "character", cursor })` / `getAssetEntity(id)` | Storage quota, Cast pages and ordered reference assets | No |
+| `getPromptEnhanceOffer()` | Read availability and the maximum USD reservation without sending a prompt | No |
+| `enhancePrompt({ prompt, taskType, approach, look }, { idempotencyKey })` | Rewrite only. Confirm the offer first and check `costUsd` and `settled` on return | Yes |
 | `assets.create`, `assets.list`, `assets.get`, `assets.update`, `assets.delete`, `assets.uploadFile` | Long-lived asset library; reference assets as `sparkray://a/…` | No |
 
 Client options: `apiKey`, `apiBaseUrl`, `timeoutMs`, `maxRetries`, `retryBaseDelayMs`,

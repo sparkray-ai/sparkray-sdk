@@ -1,7 +1,24 @@
-/* The SDK's own types, written against the API contract. They are deliberately independent of the
-   generated OpenAPI types (`@sparkray/sdk/openapi`) so that the SDK presents one normalized model
-   whichever surface answered; tests check the two agree where they overlap. Money is always a
-   decimal USD string. */
+import type { components } from "../generated/openapi.js";
+
+type LibrarySchemas = components["schemas"];
+export type PromptEnhanceOffer = LibrarySchemas["PromptEnhanceOffer"];
+export type AssetsUsage = LibrarySchemas["AssetsUsage"];
+export type AssetEntity = LibrarySchemas["AssetEntity"];
+export type AssetEntityList = LibrarySchemas["AssetEntityList"];
+export type EnhancedPrompt = LibrarySchemas["EnhancedPrompt"];
+type RewriteOptions = Omit<LibrarySchemas["EnhancePromptInput"], "task" | "prompt">;
+export type EnhancePromptInput = {
+  prompt: string;
+  taskType?: LibrarySchemas["EnhancePromptInput"]["task"];
+} & { [K in keyof RewriteOptions]?: RewriteOptions[K] | undefined };
+export interface ListAssetEntitiesOptions extends RequestOptions {
+  kind?: AssetEntity["kind"];
+  cursor?: string;
+  limit?: number;
+}
+
+/* Types below normalize the two task surfaces. Single-surface library and rewrite types above
+   use the generated contract directly. Money is always a decimal USD string. */
 
 /** `queued` | `running` | `succeeded` | `failed` | `expired` | `canceled`. */
 export type TaskState = "queued" | "running" | "succeeded" | "failed" | "expired" | "canceled";

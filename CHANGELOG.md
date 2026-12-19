@@ -4,6 +4,7 @@
 
 ### Added
 
+- `getAssetsUsage`, `listAssetEntities`, `getAssetEntity`, `getPromptEnhanceOffer` and paid `enhancePrompt`.
 - Spend guard: `createGuardedTask()` and `evaluateQuote()`. A task is created only after a usable
   quote (positive `amountUsd`), within `maxCostUsd` (worst case includes `maxAmountUsd`) and an
   optional `confirm` callback; the quoted amount is sent as `expectedCost`. `isUsableQuote()`,

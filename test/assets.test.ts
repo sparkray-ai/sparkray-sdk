@@ -392,3 +392,28 @@ void test("uploadFile takes an explicit name and does not save when the upload f
     await rm(directory, { recursive: true, force: true });
   }
 });
+void test("library usage and entity references use authenticated, encoded reads", async () => {
+  const entity = { id: "ent_1", assets: [{ uri: "sparkray://a/ast_hero" }] };
+  const api = scripted([envelope({ bytes: 7 }), envelope({ items: [entity], nextCursor: "b" }), envelope(entity)]);
+  const sdk = client(api.fetch);
+  assert.equal((await sdk.getAssetsUsage()).bytes, 7);
+  assert.equal((await sdk.listAssetEntities({ kind: "character", cursor: "a+b", limit: 3 })).nextCursor, "b");
+  assert.deepEqual((await sdk.getAssetEntity("a/b")).assets, entity.assets);
+  assert.deepEqual(api.calls.map(c => c.url), [
+    `${API}/assets/usage`, `${API}/assets/entities?kind=character&cursor=a%2Bb&limit=3`, `${API}/assets/entities/a%2Fb`,
+  ]);
+  await assert.rejects(sdk.getAssetEntity(" "), /entityId/);
+});
+
+void test("prompt enhancement maps taskType and preserves the replay key and cost", async () => {
+  const api = scripted([envelope({ prompt: "Sunrise", costUsd: "0.001" })]);
+  const result = await client(api.fetch).enhancePrompt(
+    { prompt: "Sun", taskType: "text-to-video", approach: "expand", look: "anime" },
+    { idempotencyKey: "rewrite-1" },
+  );
+  assert.equal(result.costUsd, "0.001");
+  assert.equal(api.calls[0]?.url, `${API}/prompts/enhance`);
+  assert.equal(api.calls[0]?.method, "POST");
+  assert.equal(api.calls[0]?.headers.get("Idempotency-Key"), "rewrite-1");
+  assert.deepEqual(api.calls[0]?.body, { prompt: "Sun", task: "text-to-video", approach: "expand", look: "anime" });
+});

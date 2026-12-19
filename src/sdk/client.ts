@@ -27,6 +27,12 @@ import {
 } from "./errors.js";
 import type {
   ApiModel,
+  AssetEntity,
+  AssetEntityList,
+  AssetsUsage,
+  EnhancePromptInput,
+  EnhancedPrompt,
+  ListAssetEntitiesOptions,
   Balance,
   BillableRequestOptions,
   CreateGuardedTaskOptions,
@@ -41,6 +47,7 @@ import type {
   ModelIdList,
   ModelList,
   ProbeResult,
+  PromptEnhanceOffer,
   PurgeTaskResult,
   QuoteTaskInput,
   RequestOptions,
@@ -428,6 +435,50 @@ export class SparkRayClient {
         }),
       uploadFile: (filePath, options) => this.uploadFile(filePath, options),
       generateIdempotencyKey: () => this.generateIdempotencyKey(),
+    });
+  }
+
+  getAssetsUsage(options: RequestOptions = {}): Promise<AssetsUsage> {
+    return this.apiRequest("GET", "/assets/usage", {
+      surface: "job", capability: "read_assets", retryable: true, signal: options.signal,
+    });
+  }
+
+  listAssetEntities(options: ListAssetEntitiesOptions = {}): Promise<AssetEntityList> {
+    const query = new URLSearchParams();
+    if (options.kind !== undefined) query.set("kind", options.kind);
+    if (options.cursor !== undefined) query.set("cursor", options.cursor);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    return this.apiRequest("GET", `/assets/entities${query.size ? `?${query}` : ""}`, {
+      surface: "job", capability: "read_assets", retryable: true, signal: options.signal,
+    });
+  }
+
+  async getAssetEntity(entityId: string, options: RequestOptions = {}): Promise<AssetEntity> {
+    const id = requireIdentifier(entityId, "entityId");
+    if (id === "." || id === "..") throw new TypeError("invalid entityId");
+    return this.apiRequest("GET", `/assets/entities/${encodeURIComponent(id)}`, {
+      surface: "job", capability: "read_assets", retryable: true, signal: options.signal,
+    });
+  }
+
+  /** Anonymous offer. No API key or prompt is sent to the catalog. */
+  async getPromptEnhanceOffer(options: RequestOptions = {}): Promise<PromptEnhanceOffer> {
+    const path = "/console/v1/catalog/prompt-enhance";
+    const { response, text } = await this.fetchWithRetry(
+      `${this.origin}${path}`, { method: "GET", headers: { Accept: "application/json" } }, true, options.signal,
+    );
+    return this.parseResponse<PromptEnhanceOffer>(response, text, { surface: "job", method: "GET", path }).data;
+  }
+
+  /** Paid rewrite. Reuse the key only to replay the same request. */
+  async enhancePrompt(input: EnhancePromptInput, options: BillableRequestOptions = {}): Promise<EnhancedPrompt> {
+    const { taskType, ...body } = input;
+    if (!input.prompt.trim()) throw new TypeError("prompt is required");
+    return this.apiRequest("POST", "/prompts/enhance", {
+      surface: "job", capability: "run_models", signal: options.signal,
+      headers: { "Idempotency-Key": this.idempotencyKey(options.idempotencyKey) },
+      body: { ...body, task: taskType },
     });
   }
 

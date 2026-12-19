@@ -99,6 +99,11 @@ void test("every route the client calls exists in the contract, and the removed 
     ["post", "/api/v1/files/{fileId}/commit"],
     ["post", "/api/v1/files/import"],
     ["post", "/api/v1/common/download-url"],
+    ["get", "/console/v1/catalog/prompt-enhance"],
+    ["get", "/api/v1/assets/usage"],
+    ["get", "/api/v1/assets/entities"],
+    ["get", "/api/v1/assets/entities/{id}"],
+    ["post", "/api/v1/prompts/enhance"],
     ["get", "/api/v1/assets"],
     ["post", "/api/v1/assets"],
     ["get", "/api/v1/assets/{assetId}"],
@@ -107,6 +112,14 @@ void test("every route the client calls exists in the contract, and the removed 
   ];
   for (const [method, path] of used) assert.ok(paths[path]?.[method], `${method.toUpperCase()} ${path}`);
   for (const path of Object.keys(paths)) {
-    assert.doesNotMatch(path, /assets\/(entities|usage)|^\/v1beta\/|cancel/i, path);
+    assert.doesNotMatch(path, /^\/v1beta\/|cancel/i, path);
   }
+});
+
+void test("Messages alone allows the Anthropic key header as a Bearer alternative", async () => {
+  const api = YAML.parse(await readOpenApiContract());
+  assert.deepEqual(api.security, [{ bearerAuth: [] }]);
+  assert.deepEqual(api.components.securitySchemes["x-api-key"], { type: "apiKey", in: "header", name: "x-api-key" });
+  assert.deepEqual(api.paths["/v1/messages"].post.security, [{ bearerAuth: [] }, { "x-api-key": [] }]);
+  assert.equal(api.paths["/api/v1/prompts/enhance"].post.security, undefined);
 });

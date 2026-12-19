@@ -367,6 +367,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/console/v1/catalog/prompt-enhance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Check availability and the maximum USD reservation for a prompt rewrite */
+        get: operations["getPromptEnhanceOffer"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/console/v1/catalog/models": {
         parameters: {
             query?: never;
@@ -531,6 +548,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/assets/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read library storage usage and quota
+         * @description Needs `read_assets`.
+         */
+        get: operations["getAssetsUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/entities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List library entities including Cast characters
+         * @description Needs `read_assets`.
+         */
+        get: operations["listAssetEntities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assets/entities/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a library entity and its reference assets
+         * @description Needs `read_assets`.
+         */
+        get: operations["getAssetEntity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/prompts/enhance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enhance a prompt (billable)
+         * @description Needs `run_models`. Read the anonymous prompt-enhance offer for the maximum reservation.
+         *     Reuse an Idempotency-Key only for the same rewrite. SDK taskType maps to the JSON field task.
+         *     Returns the rewritten prompt and billing details synchronously.
+         */
+        post: operations["enhancePrompt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/assets/{assetId}": {
         parameters: {
             query?: never;
@@ -657,7 +756,7 @@ export interface paths {
         /**
          * Anthropic Messages API on a SparkRay text model
          * @description Needs `run_models`. Anthropic Messages request and response format; `stream: true` returns an SSE
-         *     stream. Authentication uses `Authorization: Bearer` like every other operation. Errors produced by
+         *     stream. Send either `Authorization: Bearer` or `x-api-key`. Errors produced by
          *     SparkRay (authentication, permissions, balance, rate limit) use the `/v1` error object; errors from
          *     the model service are relayed in the shape they arrive in.
          */
@@ -1583,6 +1682,166 @@ export interface components {
             /** @description Present (true) on create when the same source was already saved. */
             existing?: boolean;
         };
+        AssetTier: {
+            id?: string;
+            name?: string;
+            minTopupUsd?: string;
+            maxCount?: number;
+            maxBytes?: number;
+            maxFileBytes?: number;
+        };
+        AssetsUsage: {
+            tier: components["schemas"]["AssetTier"];
+            count: number;
+            bytes: number;
+            limitBytes: number;
+            maxBytes: number;
+            maxCount: number;
+            full: boolean;
+            usage: {
+                count: number;
+                bytes: number;
+            };
+            limits: {
+                tier?: string;
+                maxCount?: number;
+                maxBytes?: number;
+                maxFileBytes?: number;
+                globalMaxBytes?: number;
+                nameMaxChars?: number;
+            };
+            tiers?: components["schemas"]["AssetTier"][];
+            nextTier?: components["schemas"]["AssetTier"] | null;
+            next?: components["schemas"]["AssetTier"] | null;
+            lifetimeTopupUsd?: string;
+            topupToNextTierUsd?: string;
+            scope?: {
+                [key: string]: unknown;
+            };
+            autoSave?: {
+                enabled?: boolean;
+                state?: string;
+            };
+        };
+        EntityReference: {
+            id: string;
+            uri: string;
+            kind: string;
+            name: string;
+            /** @description Temporary preview. Persist the stable uri instead. */
+            previewUrl?: string;
+            /** Format: date-time */
+            previewUrlExpiresAt?: string;
+            contentType?: string;
+            bytes?: number;
+            width?: number | null;
+            height?: number | null;
+            durationSeconds?: number | null;
+            model?: string;
+            modelName?: string;
+            source?: string;
+            sourceId?: string;
+            favorite?: boolean;
+            /** Format: date-time */
+            createdAt?: string;
+        };
+        AssetEntity: {
+            id: string;
+            uri: string;
+            /** @enum {string} */
+            kind: "character" | "prop" | "environment" | "style" | "scene";
+            name: string;
+            note?: string;
+            description?: string;
+            count: number;
+            sortOrder?: number;
+            coverAssetId?: string;
+            cover?: components["schemas"]["EntityReference"] | null;
+            assets: components["schemas"]["EntityReference"][];
+            voiceAssetId?: string;
+            voiceAsset?: components["schemas"]["EntityReference"];
+            voicePresetId?: string;
+            voiceProvider?: string;
+            voiceId?: string;
+            voiceLabel?: string;
+            voicePreviewUrl?: string;
+            /** Format: date-time */
+            likenessConsentAt?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            /** Format: date-time */
+            updatedAt?: string;
+        };
+        AssetEntityList: {
+            items: components["schemas"]["AssetEntity"][];
+            nextCursor?: string;
+        };
+        PromptEnhanceOffer: {
+            available: boolean;
+            typicalCostUsd?: string;
+            maxCostUsd?: string;
+            tasks: string[];
+            looks?: string[];
+            lookTasks?: string[];
+            approaches?: string[];
+            maxPromptChars?: number;
+            maxDirectionChars?: number;
+        };
+        EnhancePromptInput: {
+            prompt: string;
+            /**
+             * @description Target task type (SDK taskType). Omit to infer from model.
+             * @enum {string}
+             */
+            task?: "character-animation" | "chat" | "image-edit" | "image-to-image" | "image-to-video" | "reference-to-video" | "text-to-image" | "text-to-video" | "video-edit" | "video-extend";
+            model?: string;
+            /**
+             * @default balanced
+             * @enum {string}
+             */
+            approach: "balanced" | "expand" | "tighten" | "polish" | "structure";
+            /** @enum {string} */
+            look?: "cinematic" | "photoreal" | "anime" | "illustration" | "3d-render" | "product-shot";
+            locale?: string;
+            /** @enum {string} */
+            language?: "same" | "en";
+            direction?: string;
+        };
+        EnhancedPrompt: {
+            prompt: string;
+            costUsd: string;
+            settled: boolean;
+            taskId: string;
+            replayed: boolean;
+        };
+        AssetsUsageEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["AssetsUsage"];
+        };
+        AssetEntityListEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["AssetEntityList"];
+        };
+        AssetEntityEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["AssetEntity"];
+        };
+        EnhancedPromptEnvelope: components["schemas"]["EnvelopeBase"] & {
+            /** @constant */
+            code?: 200;
+            /** @constant */
+            msg?: "success";
+            data: components["schemas"]["EnhancedPrompt"];
+        };
         AssetEnvelope: components["schemas"]["EnvelopeBase"] & {
             /** @constant */
             code?: 200;
@@ -2469,6 +2728,28 @@ export interface operations {
             502: components["responses"]["BadGateway"];
         };
     };
+    getPromptEnhanceOffer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public offer. Check available and maxCostUsd before confirming a rewrite. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvelopeBase"] & {
+                        data: components["schemas"]["PromptEnhanceOffer"];
+                    };
+                };
+            };
+        };
+    };
     listPublicCatalog: {
         parameters: {
             query?: {
@@ -2705,6 +2986,121 @@ export interface operations {
             409: components["responses"]["Conflict"];
             410: components["responses"]["Gone"];
             413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    getAssetsUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read library storage usage and quota. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetsUsageEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listAssetEntities: {
+        parameters: {
+            query?: {
+                kind?: "character" | "prop" | "environment" | "style" | "scene";
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List library entities including Cast characters. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetEntityListEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    getAssetEntity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read a library entity and its reference assets. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetEntityEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    enhancePrompt: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description One key per logical create, reused for every network-level retry of that create. The same key with the same request returns the original task; with a different request it answers 409. A changed request always needs a new key. At most 255 characters (200 on `POST /api/v1/jobs/retry`). On create the key may also be sent as the body field `idempotencyKey`; the header wins. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnhancePromptInput"];
+            };
+        };
+        responses: {
+            /** @description Enhance a prompt (billable). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnhancedPromptEnvelope"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            402: components["responses"]["PaymentRequired"];
+            403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["Unavailable"];
         };
