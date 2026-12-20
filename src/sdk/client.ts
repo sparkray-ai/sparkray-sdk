@@ -1,3 +1,4 @@
+import { runBatch, downloadOutputs, type RunBatchOptions } from "./batch.js";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
@@ -649,6 +650,15 @@ export class SparkRayClient {
       capability: "run_models",
       quote: true,
     });
+  }
+
+  runBatch(rows: readonly QuoteTaskInput[], options: RunBatchOptions): Promise<TaskRecord[]> {
+    validateWaitOptions(options);
+    return runBatch(this, rows, options);
+  }
+
+  downloadOutputs(task: TaskRecord, directory: string, transport = this.transport): Promise<string[]> {
+    return downloadOutputs(this, task, directory, transport);
   }
 
   /**

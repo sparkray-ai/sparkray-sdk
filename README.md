@@ -289,3 +289,12 @@ npm test        # builds, then runs the offline test suite
 
 Tests never call the real API. See [CHANGELOG.md](CHANGELOG.md) for changes and
 [SECURITY.md](SECURITY.md) to report a vulnerability. Documentation: https://sparkray.ai/docs/sdk.
+
+## Local batches and downloads
+
+`await client.runBatch([{ model, input }], { maxTotalCostUsd: "1.25", concurrency: 4 })`
+quotes all rows and checks their combined worst case before creating anything. It returns
+successful tasks in input order. Persist IDs with `onAccepted(task, index)` for recovery.
+The ordered manifest and optional `batchId` determine replay keys. Change the ID only for
+a new paid batch. Use `await client.downloadOutputs(task, "./out")` for available files.
+This streams into new private files and returns their paths. Existing files are never replaced.

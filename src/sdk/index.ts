@@ -6,3 +6,22 @@ export * from "./spend-guard.js";
 export * from "./tasks.js";
 export type { StreamChunk, TaskStream } from "./stream.js";
 export type * from "./types.js";
+export {
+  batchIdentity,
+  batchRowKey,
+  compareQuotes,
+  quoteBatch,
+  type BatchOptions,
+  type RunBatchOptions,
+} from "./batch.js";
+import type { SparkRayClient } from "./client.js";
+import type { RunBatchOptions } from "./batch.js";
+import type { QuoteTaskInput, TaskRecord } from "./types.js";
+
+export function runBatch(client: SparkRayClient, rows: readonly QuoteTaskInput[], options: RunBatchOptions) {
+  return client.runBatch(rows, options);
+}
+
+export function downloadOutputs(client: SparkRayClient, task: TaskRecord, directory: string) {
+  return client.downloadOutputs(task, directory);
+}
