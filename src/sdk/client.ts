@@ -189,11 +189,19 @@ function parseIntegerHeader(value: string | null): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
+const MAX_PARSED_RETRY_AFTER_MS = 365 * 24 * 60 * 60 * 1_000;
+
 function parseRetryAfter(value: string | null, now: number): number | undefined {
   if (value === null) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value.trim())) return Math.max(0, Number(value) * 1_000);
-  const date = Date.parse(value);
-  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) return MAX_PARSED_RETRY_AFTER_MS;
+    if (seconds <= 0) return 0;
+    return Math.min(MAX_PARSED_RETRY_AFTER_MS, Math.round(seconds * 1_000));
+  }
+  const date = Date.parse(trimmed);
+  return Number.isNaN(date) ? undefined : Math.min(MAX_PARSED_RETRY_AFTER_MS, Math.max(0, date - now));
 }
 
 function parsePollAfterMs(value: string | null): number | undefined {
@@ -202,7 +210,9 @@ function parsePollAfterMs(value: string | null): number | undefined {
   if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return undefined;
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
-  return Math.min(MAX_POLL_AFTER_HINT_MS, Math.max(MIN_POLL_AFTER_HINT_MS, Math.round(parsed)));
+  if (parsed <= MIN_POLL_AFTER_HINT_MS) return MIN_POLL_AFTER_HINT_MS;
+  if (parsed >= MAX_POLL_AFTER_HINT_MS) return MAX_POLL_AFTER_HINT_MS;
+  return Math.round(parsed);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -804,6 +814,8 @@ export class SparkRayClient {
     let lastTask: TaskRecord | undefined;
     let attempt = 0;
     let consecutiveErrors = 0;
+    const callerSpecifiedInterval =
+      options.intervalMs !== undefined || options.maxIntervalMs !== undefined;
     const fixedInterval = options.intervalMs !== undefined && options.maxIntervalMs === undefined;
     const initialMs =
       options.intervalMs ??
@@ -865,7 +877,7 @@ export class SparkRayClient {
         const left = limit - (this.now() - startedAt);
         if (left <= 0) throw new SparkRayWaitTimeoutError(id, limit, lastTask);
         const pollDelay =
-          !hadTransientError && pollAfterMs !== undefined
+          !hadTransientError && !callerSpecifiedInterval && pollAfterMs !== undefined
             ? this.positiveJitter(pollAfterMs, 0.15)
             : fixedInterval
               ? initialMs
@@ -1196,7 +1208,7 @@ export class SparkRayClient {
       parsed = JSON.parse(text);
     } catch {
       this.observe(response, context, undefined);
-      throw notFromTheApi("API response was not valid JSON", response, text, this.proxyHint());
+      throw notFromTheApi("API response was not valid JSON", response, text, this.now(), this.proxyHint());
     }
     const record = asRecord(parsed);
     const headerRequestId =
@@ -1205,7 +1217,7 @@ export class SparkRayClient {
       typeof record?.request_id === "string" ? record.request_id : headerRequestId || undefined;
     this.observe(response, context, requestId);
     if (!record) {
-      throw notFromTheApi("API response was not a JSON object", response, text, this.proxyHint());
+      throw notFromTheApi("API response was not a JSON object", response, text, this.now(), this.proxyHint());
     }
     if (!response.ok || (context.surface === "job" && record.code !== 200)) {
       throw this.errorFromRecord(response, record, text, { ...context, requestId });
@@ -1234,11 +1246,11 @@ export class SparkRayClient {
     try {
       parsed = JSON.parse(text);
     } catch {
-      return notFromTheApi("API response was not valid JSON", response, text, this.proxyHint());
+      return notFromTheApi("API response was not valid JSON", response, text, this.now(), this.proxyHint());
     }
     const record = asRecord(parsed);
     if (!record) {
-      return notFromTheApi("API response was not a JSON object", response, text, this.proxyHint());
+      return notFromTheApi("API response was not a JSON object", response, text, this.now(), this.proxyHint());
     }
     const headerRequestId =
       response.headers.get("x-sparkray-request-id") ?? response.headers.get("x-request-id") ?? undefined;
@@ -1289,6 +1301,7 @@ export class SparkRayClient {
         "API response was not a SparkRay response",
         response,
         text,
+        this.now(),
         this.proxyHint(),
       );
     }
@@ -1447,6 +1460,7 @@ function notFromTheApi(
   reason: string,
   response: Response,
   text: string,
+  now: number,
   proxyHint?: string,
 ): SparkRayApiError {
   const described = describeForeignBody(text);
@@ -1465,9 +1479,11 @@ function notFromTheApi(
             " API answered instead.",
         ];
   const body = text.trim().slice(0, RETAINED_BODY_LIMIT);
+  const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), now);
   return new SparkRayApiError(sentences.join(" "), {
     status: response.status,
     dialect: "foreign",
+    ...(retryAfterMs === undefined ? {} : { retryAfterSeconds: retryAfterMs / 1_000 }),
     ...(body === "" ? {} : { responseBody: body }),
   });
 }

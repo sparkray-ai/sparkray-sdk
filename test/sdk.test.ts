@@ -775,6 +775,85 @@ void test("waitForTask honors X-SparkRay-Poll-After-Ms header clamped to 500ms..
   assert.deepEqual(delays, [575, 9200, 34500, 8438]);
 });
 
+void test("explicit caller intervalMs / maxIntervalMs ignores X-SparkRay-Poll-After-Ms while still obeying Retry-After", async () => {
+  let clock = 0;
+  const fixedDelays: number[] = [];
+  const fixedMock = scriptedFetch([
+    bare(record({ taskId: "sr_explicit", state: "running" }), 200, { "X-SparkRay-Poll-After-Ms": "12000" }),
+    Response.json(
+      { error: { message: "slow down", type: "rate_limit_error", code: "rate_limit_exceeded" } },
+      { status: 429, headers: { "Retry-After": "5" } },
+    ),
+    bare(record({ taskId: "sr_explicit", state: "succeeded", settled: true })),
+  ]);
+  await clientWith(fixedMock.fetch, {
+    now: () => clock,
+    random: () => 1,
+    sleep: (ms) => {
+      fixedDelays.push(ms);
+      clock += ms;
+      return Promise.resolve();
+    },
+  }).waitForTask("sr_explicit", { intervalMs: 750, timeoutMs: 60_000 });
+  // Poll 1 ignores 12000ms server hint (stays 750ms); poll 2 obeys 429 Retry-After: 5 (+25% = 6250ms).
+  assert.deepEqual(fixedDelays, [750, 6250]);
+
+  let t2 = 0;
+  const maxOnlyDelays: number[] = [];
+  const maxOnlyMock = scriptedFetch([
+    bare(record({ taskId: "sr_maxonly", state: "running" }), 200, { "X-SparkRay-Poll-After-Ms": "15000" }),
+    bare(record({ taskId: "sr_maxonly", state: "succeeded", settled: true })),
+  ]);
+  await clientWith(maxOnlyMock.fetch, {
+    now: () => t2,
+    random: () => 0.5,
+    sleep: (ms) => {
+      maxOnlyDelays.push(ms);
+      t2 += ms;
+      return Promise.resolve();
+    },
+  }).waitForTask("sr_maxonly", { maxIntervalMs: 4000, timeoutMs: 60_000 });
+  assert.deepEqual(maxOnlyDelays, [2000]);
+});
+
+void test("non-JSON HTML 429/503 gateway errors preserve retryAfterSeconds and are honored in waitForTask", async () => {
+  let clock = 0;
+  const delays: number[] = [];
+  const mock = scriptedFetch([
+    new Response("<html>503 Service Unavailable</html>", {
+      status: 503,
+      headers: { "content-type": "text/html", "Retry-After": "30" },
+    }),
+    bare(record({ taskId: "sr_html503", state: "succeeded", settled: true })),
+  ]);
+  const task = await clientWith(mock.fetch, {
+    maxRetries: 2,
+    now: () => clock,
+    random: () => 1, // +25% positive jitter
+    sleep: (ms) => {
+      delays.push(ms);
+      clock += ms;
+      return Promise.resolve();
+    },
+  }).waitForTask("sr_html503", { timeoutMs: 120_000 });
+  assert.equal(task.state, "succeeded");
+  assert.equal(mock.calls.length, 2);
+  assert.deepEqual(delays, [37_500]);
+
+  const direct = scriptedFetch([
+    new Response("<html>429 Too Many Requests</html>", {
+      status: 429,
+      headers: { "content-type": "text/html", "Retry-After": "12" },
+    }),
+  ]);
+  await assert.rejects(clientWith(direct.fetch).getBalance(), (error: unknown) => {
+    assert.ok(error instanceof SparkRayApiError);
+    assert.equal(error.status, 429);
+    assert.equal(error.retryAfterSeconds, 12);
+    return true;
+  });
+});
+
 void test("the overall wait deadline interrupts a stalled HTTP body while preserving the task identity", async () => {
   let canceled = false;
   const controller = new AbortController();
