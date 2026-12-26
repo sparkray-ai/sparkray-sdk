@@ -1,0 +1,40 @@
+name: Release to JSR
+
+# Published through JSR OIDC (GitHub Actions trusted publishing): once @sparkray/sdk is linked to
+# sparkray-ai/sparkray-sdk on https://jsr.io, no long-lived token is required.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish-jsr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Verify jsr.json version matches package.json
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          JSR_VER=$(node -p "require('./jsr.json').version")
+          if [ "$PKG_VER" != "$JSR_VER" ]; then
+            echo "Version mismatch: package.json=$PKG_VER vs jsr.json=$JSR_VER"
+            exit 1
+          fi
+      - name: Publish @sparkray/sdk to JSR
+        run: npx --yes jsr publish

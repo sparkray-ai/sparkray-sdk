@@ -55,11 +55,28 @@ export function batchRowKey(identity: string, index: number): string {
   return `batch-${identity}-${index}`;
 }
 
+export interface BatchQuoteItem {
+  model: string;
+  idempotencyKey: string;
+  amountUsd: string;
+  worstCaseUsd: string;
+}
+
+export interface BatchQuotePlan {
+  totalUsd: string;
+  worstCaseUsd: string;
+  items: BatchQuoteItem[];
+}
+
+export type QuoteComparisonItem =
+  | { model: string; usdAmount: string; unit: string }
+  | { model: string; usdAmount: null; unit: null; error: string };
+
 export async function quoteBatch(
   client: SparkRayClient,
   rows: readonly QuoteTaskInput[],
   options: BatchOptions = {},
-) {
+): Promise<BatchQuotePlan> {
   if (!rows.length) throw new TypeError("provide at least one batch row");
   const identity = batchIdentity(rows, options.batchId);
   const items = await bounded(rows.length, options.concurrency ?? 4, async (index) => {
@@ -81,7 +98,11 @@ export async function quoteBatch(
   };
 }
 
-export async function runBatch(client: SparkRayClient, rows: readonly QuoteTaskInput[], options: RunBatchOptions) {
+export async function runBatch(
+  client: SparkRayClient,
+  rows: readonly QuoteTaskInput[],
+  options: RunBatchOptions,
+): Promise<TaskRecord[]> {
   const cap = normalizeMaxCost(options.maxTotalCostUsd);
   if (!cap) throw new TypeError("maxTotalCostUsd is required");
   const snapshot: QuoteTaskInput[] = JSON.parse(JSON.stringify(rows));
@@ -114,7 +135,7 @@ export async function compareQuotes(
   models: string[],
   input: Record<string, unknown>,
   options: RequestOptions = {},
-) {
+): Promise<QuoteComparisonItem[]> {
   if (models.length < 2) throw new RangeError("provide at least two models");
   const results = await bounded(models.length, 8, async (index) => {
     const model = models[index]!;
@@ -140,7 +161,7 @@ export async function downloadOutputs(
   task: TaskRecord,
   directory: string,
   transport: typeof fetch = fetch,
-) {
+): Promise<string[]> {
   await mkdir(directory, { recursive: true });
   const paths: string[] = [];
   const safe = (value: string) => value.replace(/[^a-zA-Z0-9_.-]/g, "_").slice(-100);
