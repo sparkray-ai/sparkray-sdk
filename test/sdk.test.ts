@@ -376,7 +376,7 @@ void test("reads honor Retry-After, back off without it, and never retry other 4
     },
   });
   await client.getBalance();
-  assert.deepEqual(delays, [3000, 1000]);
+  assert.deepEqual(delays, [3375, 1000]);
   const notFound = scriptedFetch([Response.json({ code: 404, msg: "not found" }, { status: 404 })]);
   await assert.rejects(
     clientWith(notFound.fetch, { maxRetries: 2, sleep: () => assert.fail("must not retry") }).getBalance(),
@@ -581,25 +581,198 @@ void test("run quotes, creates with expectedCost = amountUsd and waits, all unde
   assert.equal(mock.calls.length, 4, "an invalid wait option must not quote or create first");
 });
 
-void test("polling backs off from 2 s to at most 5 s by default", async () => {
+void test("polling backs off progressively from 2 s to 20 s with snappy first 15 s and non-clamped jitter", async () => {
   let clock = 0;
   const delays: number[] = [];
   const mock = scriptedFetch([
-    ...Array.from({ length: 5 }, () => bare(record({ taskId: "sr_backoff", state: "running" }))),
+    ...Array.from({ length: 8 }, () => bare(record({ taskId: "sr_backoff", state: "running" }))),
     bare(record({ taskId: "sr_backoff", state: "succeeded", output: { assets: [{ pending: true, unavailable: true }] } })),
   ]);
   const client = clientWith(mock.fetch, {
     now: () => clock,
-    random: () => 0,
+    random: () => 0.5,
     sleep: (ms) => {
       delays.push(ms);
       clock += ms;
       return Promise.resolve();
     },
   });
-  const task = await client.waitForTask("sr_backoff", { timeoutMs: 60_000 });
+  const task = await client.waitForTask("sr_backoff", { timeoutMs: 300_000 });
   assert.equal(task.state, "succeeded");
-  assert.deepEqual(delays, [2000, 3000, 4500, 5000, 5000]);
+  assert.deepEqual(delays, [2000, 3000, 4500, 6750, 10125, 15188, 20000, 20000]);
+
+  // Jitter is applied AFTER clamping, so capped high-attempt polls spread across [15s, 25s] instead of flat 20s.
+  const lowDelays: number[] = [];
+  const highDelays: number[] = [];
+  for (const [rand, out] of [[0, lowDelays], [1, highDelays]] as const) {
+    let t = 0;
+    const m = scriptedFetch([
+      ...Array.from({ length: 8 }, () => bare(record({ taskId: "sr_jitter", state: "running" }))),
+      bare(record({ taskId: "sr_jitter", state: "succeeded", settled: true })),
+    ]);
+    await clientWith(m.fetch, {
+      now: () => t,
+      random: () => rand,
+      sleep: (ms) => {
+        out.push(ms);
+        t += ms;
+        return Promise.resolve();
+      },
+    }).waitForTask("sr_jitter", { timeoutMs: 300_000 });
+  }
+  assert.equal(lowDelays.at(-1), 15_000);
+  assert.equal(highDelays.at(-1), 25_000);
+  assert.notEqual(lowDelays.at(-1), highDelays.at(-1));
+});
+
+void test("waitForTask disables inner getTask retries (zero 3x amplification on 429/503)", async () => {
+  let clock = 0;
+  const delays: number[] = [];
+  const mock = scriptedFetch([
+    Response.json(
+      { error: { message: "rate limited", type: "rate_limit_error", code: "rate_limit_exceeded" } },
+      { status: 429 },
+    ),
+    unifiedError(503, "temporarily unavailable", "api_error", "unavailable"),
+    bare(record({ taskId: "sr_no_amp", state: "succeeded", settled: true })),
+  ]);
+  const client = clientWith(mock.fetch, {
+    maxRetries: 2,
+    now: () => clock,
+    random: () => 0.5,
+    sleep: (ms) => {
+      delays.push(ms);
+      clock += ms;
+      return Promise.resolve();
+    },
+  });
+  const task = await client.waitForTask("sr_no_amp", { timeoutMs: 120_000 });
+  assert.equal(task.state, "succeeded");
+  // Exactly 3 calls total: 1 for 429, 1 for 503, 1 for final 200 (never 3x nested retries!).
+  assert.equal(mock.calls.length, 3);
+  assert.equal(delays.length, 2);
+});
+
+void test("waitForTask honors Retry-After (seconds and HTTP-date) with +0..25% positive jitter and never drops past 60s", async () => {
+  let clock = Date.parse("2026-12-26T10:00:00Z");
+  const delays: number[] = [];
+  const httpDate = new Date(clock + 150_000 + 40_000).toUTCString(); // 40s after first 150s sleep
+  const mock = scriptedFetch([
+    Response.json(
+      { error: { message: "slow down", type: "rate_limit_error", code: "rate_limit_exceeded" } },
+      { status: 429, headers: { "Retry-After": "120" } },
+    ),
+    Response.json(
+      { error: { message: "unavailable", type: "api_error", code: "unavailable" } },
+      { status: 503, headers: { "Retry-After": httpDate } },
+    ),
+    bare(record({ taskId: "sr_ra", state: "succeeded", settled: true })),
+  ]);
+  const client = clientWith(mock.fetch, {
+    maxRetries: 2,
+    now: () => clock,
+    random: () => 1, // +25% positive jitter
+    sleep: (ms) => {
+      delays.push(ms);
+      clock += ms;
+      return Promise.resolve();
+    },
+  });
+  const task = await client.waitForTask("sr_ra", { timeoutMs: 600_000 });
+  assert.equal(task.state, "succeeded");
+  assert.equal(mock.calls.length, 3);
+  // 120s * 1.25 = 150000ms (never discarded or hammered at 5s!); 40s * 1.25 = 50000ms.
+  assert.deepEqual(delays, [150_000, 50_000]);
+
+  // Never exceeds caller timeoutMs even when Retry-After is much larger.
+  let t2 = 0;
+  const clampedDelays: number[] = [];
+  const capped = scriptedFetch([
+    Response.json(
+      { error: { message: "slow down", type: "rate_limit_error", code: "rate_limit_exceeded" } },
+      { status: 429, headers: { "Retry-After": "120" } },
+    ),
+  ]);
+  await assert.rejects(
+    clientWith(capped.fetch, {
+      maxRetries: 2,
+      now: () => t2,
+      random: () => 1,
+      sleep: (ms) => {
+        clampedDelays.push(ms);
+        t2 += ms;
+        return Promise.resolve();
+      },
+    }).waitForTask("sr_ra_cap", { timeoutMs: 10_000 }),
+    SparkRayWaitTimeoutError,
+  );
+  assert.equal(capped.calls.length, 1);
+  assert.deepEqual(clampedDelays, [10_000]);
+});
+
+void test("waitForTask strictly honors caller intervalMs and maxIntervalMs", async () => {
+  let clock = 0;
+  const fixedDelays: number[] = [];
+  const fixedMock = scriptedFetch([
+    bare(record({ taskId: "sr_fixed", state: "running" })),
+    bare(record({ taskId: "sr_fixed", state: "running" })),
+    bare(record({ taskId: "sr_fixed", state: "succeeded", settled: true })),
+  ]);
+  await clientWith(fixedMock.fetch, {
+    now: () => clock,
+    random: () => 1,
+    sleep: (ms) => {
+      fixedDelays.push(ms);
+      clock += ms;
+      return Promise.resolve();
+    },
+  }).waitForTask("sr_fixed", { intervalMs: 750, timeoutMs: 30_000 });
+  assert.deepEqual(fixedDelays, [750, 750]);
+
+  let t2 = 0;
+  const customProgressive: number[] = [];
+  const progMock = scriptedFetch([
+    ...Array.from({ length: 4 }, () => bare(record({ taskId: "sr_prog", state: "running" }))),
+    bare(record({ taskId: "sr_prog", state: "succeeded", settled: true })),
+  ]);
+  await clientWith(progMock.fetch, {
+    now: () => t2,
+    random: () => 0.5,
+    sleep: (ms) => {
+      customProgressive.push(ms);
+      t2 += ms;
+      return Promise.resolve();
+    },
+  }).waitForTask("sr_prog", { intervalMs: 1000, maxIntervalMs: 3000, timeoutMs: 60_000 });
+  assert.deepEqual(customProgressive, [1000, 1500, 2250, 3000]);
+  await assert.rejects(
+    clientWith(scriptedFetch([]).fetch).waitForTask("sr_bad", { intervalMs: 2000, maxIntervalMs: 1000 }),
+    TypeError,
+  );
+});
+
+void test("waitForTask honors X-SparkRay-Poll-After-Ms header clamped to 500ms..30s with jitter", async () => {
+  let clock = 0;
+  const delays: number[] = [];
+  const mock = scriptedFetch([
+    bare(record({ taskId: "sr_hint", state: "running" }), 200, { "X-SparkRay-Poll-After-Ms": "100" }),
+    bare(record({ taskId: "sr_hint", state: "running" }), 200, { "X-SparkRay-Poll-After-Ms": "8000" }),
+    bare(record({ taskId: "sr_hint", state: "running" }), 200, { "X-SparkRay-Poll-After-Ms": "99999" }),
+    bare(record({ taskId: "sr_hint", state: "running" }), 200, { "X-SparkRay-Poll-After-Ms": "invalid" }),
+    bare(record({ taskId: "sr_hint", state: "succeeded", settled: true })),
+  ]);
+  await clientWith(mock.fetch, {
+    now: () => clock,
+    random: () => 1, // +15% jitter on hint; +25% on fallback
+    sleep: (ms) => {
+      delays.push(ms);
+      clock += ms;
+      return Promise.resolve();
+    },
+  }).waitForTask("sr_hint", { timeoutMs: 300_000 });
+  // 100 -> clamped 500 * 1.15 = 575; 8000 * 1.15 = 9200; 99999 -> clamped 30000 * 1.15 = 34500;
+  // invalid falls back to progressive attempt 3 (6750 * 1.25 = 8438).
+  assert.deepEqual(delays, [575, 9200, 34500, 8438]);
 });
 
 void test("the overall wait deadline interrupts a stalled HTTP body while preserving the task identity", async () => {

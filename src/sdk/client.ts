@@ -85,7 +85,9 @@ export const DEFAULT_WAIT_GRACE_MS = 60_000;
 /** Used for the wait until a task record (and its `deadlineAt`) has been read. */
 export const DEFAULT_WAIT_TIMEOUT_MS = 20 * 60_000 + DEFAULT_WAIT_GRACE_MS;
 export const DEFAULT_WAIT_INTERVAL_MS = 2_000;
-export const MAX_DEFAULT_WAIT_INTERVAL_MS = 5_000;
+export const MAX_DEFAULT_WAIT_INTERVAL_MS = 20_000;
+export const MIN_POLL_AFTER_HINT_MS = 500;
+export const MAX_POLL_AFTER_HINT_MS = 30_000;
 export const DEFAULT_MAX_RETRIES = 2;
 export const DEFAULT_RETRY_BASE_DELAY_MS = 500;
 export const DEFAULT_MAX_RETRY_DELAY_MS = 8_000;
@@ -111,6 +113,7 @@ interface ApiResult<T> {
   data: T;
   requestId: string | undefined;
   status: number;
+  headers: Headers;
 }
 
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
@@ -193,6 +196,15 @@ function parseRetryAfter(value: string | null, now: number): number | undefined 
   return Number.isNaN(date) ? undefined : Math.max(0, date - now);
 }
 
+function parsePollAfterMs(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return Math.min(MAX_POLL_AFTER_HINT_MS, Math.max(MIN_POLL_AFTER_HINT_MS, Math.round(parsed)));
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -241,12 +253,21 @@ function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void>
 }
 
 function validateWaitOptions(options: WaitForTaskOptions): void {
-  const { intervalMs, timeoutMs } = options;
+  const { intervalMs, maxIntervalMs, timeoutMs } = options;
   if (
     intervalMs !== undefined &&
     (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 60_000)
   ) {
     throw new TypeError("intervalMs must be an integer between 100 and 60000");
+  }
+  if (
+    maxIntervalMs !== undefined &&
+    (!Number.isInteger(maxIntervalMs) || maxIntervalMs < 100 || maxIntervalMs > 60_000)
+  ) {
+    throw new TypeError("maxIntervalMs must be an integer between 100 and 60000");
+  }
+  if (intervalMs !== undefined && maxIntervalMs !== undefined && maxIntervalMs < intervalMs) {
+    throw new TypeError("maxIntervalMs must be at least intervalMs");
   }
   if (
     timeoutMs !== undefined &&
@@ -764,7 +785,9 @@ export class SparkRayClient {
   }
 
   /**
-   * Poll `GET /v1/tasks/{id}` until the task is terminal. Starts at 2 s and backs off to 5 s.
+   * Poll `GET /v1/tasks/{id}` until the task is terminal. Starts at 2 s (`2s -> 3s -> 4.5s` in the
+   * first ~15 s) and backs off progressively to 20 s with jitter, honoring `X-SparkRay-Poll-After-Ms`
+   * and `Retry-After` on 429/503. Each poll is a single attempt (no nested retry amplification).
    * The default timeout is the task's `deadlineAt` plus 60 s. Network, 429 and 5xx poll errors are
    * retried inside the same timeout. On timeout, `SparkRayWaitTimeoutError` carries the task ID:
    * the task keeps running and is billed normally - resume polling, never resubmit.
@@ -780,6 +803,15 @@ export class SparkRayClient {
     let derived = options.timeoutMs !== undefined;
     let lastTask: TaskRecord | undefined;
     let attempt = 0;
+    let consecutiveErrors = 0;
+    const fixedInterval = options.intervalMs !== undefined && options.maxIntervalMs === undefined;
+    const initialMs =
+      options.intervalMs ??
+      (options.maxIntervalMs !== undefined
+        ? Math.min(DEFAULT_WAIT_INTERVAL_MS, options.maxIntervalMs)
+        : DEFAULT_WAIT_INTERVAL_MS);
+    const maxMs = options.maxIntervalMs ?? options.intervalMs ?? MAX_DEFAULT_WAIT_INTERVAL_MS;
+
     for (;;) {
       const remaining = limit - (this.now() - startedAt);
       if (remaining <= 0) throw new SparkRayWaitTimeoutError(id, limit, lastTask);
@@ -790,13 +822,28 @@ export class SparkRayClient {
       );
       try {
         let fresh: TaskRecord | undefined;
+        let pollAfterMs: number | undefined;
+        let retryAfterMs: number | undefined;
+        let hadTransientError = false;
         try {
-          fresh = await this.getTask(id, { signal: deadline.signal });
+          const polled = await this.pollTask(id, deadline.signal);
+          fresh = polled.task;
+          pollAfterMs = polled.pollAfterMs;
         } catch (error) {
           if (deadline.signal.aborted) throw abortError(deadline.signal);
           if (!isTransientPollError(error)) throw error;
+          hadTransientError = true;
+          consecutiveErrors += 1;
+          if (
+            error instanceof SparkRayApiError &&
+            error.retryAfterSeconds !== undefined &&
+            error.retryAfterSeconds > 0
+          ) {
+            retryAfterMs = this.positiveJitter(error.retryAfterSeconds * 1_000, 0.25);
+          }
         }
         if (fresh) {
+          consecutiveErrors = 0;
           lastTask = fresh;
           if (!derived) {
             derived = true;
@@ -817,18 +864,43 @@ export class SparkRayClient {
         }
         const left = limit - (this.now() - startedAt);
         if (left <= 0) throw new SparkRayWaitTimeoutError(id, limit, lastTask);
-        const delay =
-          options.intervalMs ??
-          Math.min(
-            MAX_DEFAULT_WAIT_INTERVAL_MS,
-            Math.round(DEFAULT_WAIT_INTERVAL_MS * 1.5 ** attempt * (1 + this.random() * 0.2)),
-          );
+        const pollDelay =
+          !hadTransientError && pollAfterMs !== undefined
+            ? this.positiveJitter(pollAfterMs, 0.15)
+            : fixedInterval
+              ? initialMs
+              : this.pollJitter(Math.min(maxMs, Math.round(initialMs * 1.5 ** attempt)));
+        let delay = pollDelay;
+        if (hadTransientError) {
+          const errorDelay = fixedInterval
+            ? initialMs
+            : this.pollJitter(Math.min(maxMs, Math.round(initialMs * 2 ** Math.min(consecutiveErrors, 10))));
+          delay = Math.max(pollDelay, errorDelay, retryAfterMs ?? 0);
+        }
         attempt += 1;
         await this.sleep(Math.min(delay, left), deadline.signal);
       } finally {
         deadline.dispose();
       }
     }
+  }
+
+  /** Single-attempt task read used inside waitForTask (no inner retry amplification). */
+  private async pollTask(
+    taskId: string,
+    signal?: AbortSignal,
+  ): Promise<{ task: TaskRecord; pollAfterMs: number | undefined }> {
+    const id = encodeURIComponent(requireIdentifier(taskId, "taskId"));
+    const result = await this.apiCall<unknown>("GET", `/tasks/${id}`, {
+      surface: "unified",
+      retryable: false,
+      signal,
+      capability: "read_tasks",
+    });
+    return {
+      task: normalizeTaskRecord(result.data),
+      pollAfterMs: parsePollAfterMs(result.headers.get("x-sparkray-poll-after-ms")),
+    };
   }
 
   /**
@@ -866,6 +938,7 @@ export class SparkRayClient {
     }
     return await this.waitForTask(task.taskId, {
       ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
+      ...(options.maxIntervalMs === undefined ? {} : { maxIntervalMs: options.maxIntervalMs }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
       ...(options.onUpdate === undefined ? {} : { onUpdate: options.onUpdate }),
       signal: options.signal,
@@ -1146,9 +1219,9 @@ export class SparkRayClient {
           dialect: "job",
         });
       }
-      return { data: record.data as T, requestId, status: response.status };
+      return { data: record.data as T, requestId, status: response.status, headers: response.headers };
     }
-    return { data: record as T, requestId, status: response.status };
+    return { data: record as T, requestId, status: response.status, headers: response.headers };
   }
 
   /** Turn a non-success response body (either dialect, or a foreign one) into a typed error. */
@@ -1343,9 +1416,20 @@ export class SparkRayClient {
     return hint === undefined ? "network request failed" : `network request failed. ${hint}`;
   }
 
-  /** Exponential backoff with jitter, capped; a server `Retry-After` is honored as given. */
+  /** Apply ±25% jitter after clamping so capped intervals stay spread across clients. */
+  private pollJitter(baseMs: number): number {
+    return Math.max(1, Math.round(baseMs * (0.75 + this.random() * 0.5)));
+  }
+
+  /** Apply positive jitter (+0..maxFraction) so clients never wake earlier than requested. */
+  private positiveJitter(baseMs: number, maxFraction: number): number {
+    if (baseMs <= 0) return 0;
+    return Math.round(baseMs * (1 + this.random() * maxFraction));
+  }
+
+  /** Exponential backoff with jitter, capped; a server `Retry-After` gets +0..25% positive jitter. */
   private retryDelay(attempt: number, retryAfter?: number): number {
-    if (retryAfter !== undefined) return retryAfter;
+    if (retryAfter !== undefined) return this.positiveJitter(retryAfter, 0.25);
     const exponential = this.retryBaseDelayMs * 2 ** attempt;
     const jitter = 0.75 + this.random() * 0.5;
     return Math.min(Math.round(exponential * jitter), this.maxRetryDelayMs);

@@ -343,8 +343,17 @@ export interface RetryTaskOptions extends BillableRequestOptions {
 }
 
 export interface WaitForTaskOptions extends RequestOptions {
-  /** Fixed poll interval when set; otherwise starts at 2 s and backs off to 5 s. */
+  /**
+   * Poll interval in milliseconds. When set without `maxIntervalMs`, polls at this fixed interval.
+   * When set together with `maxIntervalMs`, starts at `intervalMs` and backs off progressively to
+   * `maxIntervalMs`. When omitted, starts at 2 s and backs off progressively to 20 s.
+   */
   intervalMs?: number | undefined;
+  /**
+   * Progressive poll interval ceiling in milliseconds (100–60000). Defaults to 20 s when
+   * `intervalMs` is omitted.
+   */
+  maxIntervalMs?: number | undefined;
   /** Overall local wait. Defaults to the task's `deadlineAt` plus 60 s. */
   timeoutMs?: number | undefined;
   onUpdate?: ((task: TaskRecord) => void | Promise<void>) | undefined;
