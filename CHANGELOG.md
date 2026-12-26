@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.1 — 2026-12-26
+
+### Changed
+
+- Hardened `waitForTask()` polling: disabled nested `getTask()` retries inside the wait loop, raised the default progressive backoff cap from 5 s to 20 s with post-clamp ±25% jitter, honored `Retry-After` (delta-seconds and HTTP-date) with +0..25% positive jitter, and supported `X-SparkRay-Poll-After-Ms` server hints (500 ms–30 s) when caller intervals are not explicitly set.
+
+### Fixed
+
+- Preserved `retryAfterSeconds` on non-JSON gateway 429/503 errors and guarded `Retry-After` / `X-SparkRay-Poll-After-Ms` parsing against numeric overflow.
+- Ensured explicit `intervalMs` / `maxIntervalMs` options take precedence over server poll hints.
+
+## 0.2.0 — 2026-12-21
 
 ### Added
 
