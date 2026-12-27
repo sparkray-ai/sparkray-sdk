@@ -10,7 +10,7 @@
   },
   "homepage": "https://sparkray.ai",
   "bugs": {
-    "url": "https://sparkray.ai/contact"
+    "url": "https://github.com/sparkray-ai/sparkray-sdk/issues"
   },
   "publishConfig": {
     "access": "public"
