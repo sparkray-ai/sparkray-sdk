@@ -1,4 +1,4 @@
-import type { TaskQuote, TaskRecord } from "./types.js";
+import type { BatchRow, TaskQuote, TaskRecord } from "./types.js";
 
 /**
  * Machine-readable reasons a job-surface (`/api/v1/*`) failure may carry as `data.reason`.
@@ -40,6 +40,19 @@ export const isAssetErrorReason = isKnownErrorReason;
 
 /** Root of every error this SDK raises on purpose. `instanceof SparkRayError` catches them all. */
 export class SparkRayError extends Error {
+  /* `declare` keeps these off errors that have nothing to report. */
+  /** The task this error is about. It was created: read it by ID. Submitting again is a second paid task. */
+  declare readonly taskId?: string | undefined;
+  /** The key the create was sent with, including a generated one. */
+  declare readonly idempotencyKey?: string | undefined;
+  /**
+   * Set when a create failed. `true`: the task may exist, so send the same request again unchanged
+   * with `idempotencyKey`. `false`: every attempt was refused and nothing was created.
+   */
+  declare readonly outcomeUnknown?: boolean | undefined;
+  /** Set on the error `runBatch` throws: every row, in input order. Not enumerable. */
+  declare readonly batchRows?: readonly BatchRow[] | undefined;
+
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "SparkRayError";
@@ -133,7 +146,8 @@ export class SparkRayAuthenticationError extends SparkRayApiError {
  * - `model_not_allowed`: this key may not use the requested model (job code 40301).
  * - `ip_not_allowed`: the client IP is not on the key's allow list (job code 40302).
  * - `missing_capability`: the key lacks the permission this route needs (see `capability`).
- * - `forbidden`: refused for another or unstated reason.
+ * - `forbidden`: refused for another or unstated reason. Also the kind of
+ *   {@link SparkRayEmailNotVerifiedError} and {@link SparkRayModelUnavailableError}.
  */
 export type PermissionDeniedKind =
   | "model_not_allowed"
@@ -149,6 +163,22 @@ export class SparkRayPermissionError extends SparkRayApiError {
     super(message, options);
     this.name = "SparkRayPermissionError";
     this.kind = options.kind;
+  }
+}
+
+/** 403 / 40310: verify the account's email address first. The key's permissions are not the cause. */
+export class SparkRayEmailNotVerifiedError extends SparkRayPermissionError {
+  constructor(message: string, options: SparkRayApiErrorOptions) {
+    super(message, { ...options, kind: "forbidden" });
+    this.name = "SparkRayEmailNotVerifiedError";
+  }
+}
+
+/** 403 / 40303: the account cannot use this model. Changing the key does not help. */
+export class SparkRayModelUnavailableError extends SparkRayPermissionError {
+  constructor(message: string, options: SparkRayApiErrorOptions) {
+    super(message, { ...options, kind: "forbidden" });
+    this.name = "SparkRayModelUnavailableError";
   }
 }
 
@@ -443,6 +473,8 @@ const JOB = {
   spendCap: 40202,
   modelNotAllowed: 40301,
   ipNotAllowed: 40302,
+  modelUnavailable: 40303,
+  emailNotVerified: 40310,
   priceChanged: 40901,
   tooManyActive: 42901,
 } as const;
@@ -477,16 +509,25 @@ export function createApiError(
     case 401:
       return new SparkRayAuthenticationError(message, options);
     case 402:
+      // The code decides; the wording is only a fallback for replies without a specific one.
+      if (code === JOB.insufficientBalance || code === "insufficient_balance") {
+        return new SparkRayInsufficientBalanceError(message, options);
+      }
       if (code === JOB.spendCap || code === "spend_cap_exceeded" || includes(message, "spend cap")) {
         return new SparkRaySpendCapExceededError(message, options);
       }
-      if (code === JOB.insufficientBalance || includes(message, "insufficient balance")) {
+      if (includes(message, "insufficient balance")) {
         return new SparkRayInsufficientBalanceError(message, options);
       }
       return new SparkRayPaymentRequiredError(message, options);
     case 403: {
+      if (code === JOB.emailNotVerified) return new SparkRayEmailNotVerifiedError(message, options);
+      // `/v1/tasks` reports 40303 as a plain `forbidden`, so its fixed sentence is recognized too.
+      if (code === JOB.modelUnavailable || includes(message, "this model isn't available on this account")) {
+        return new SparkRayModelUnavailableError(message, options);
+      }
       const kind: PermissionDeniedKind =
-        code === JOB.modelNotAllowed || includes(message, "model not allowed")
+        code === JOB.modelNotAllowed || code === "model_not_allowed" || includes(message, "model not allowed")
           ? "model_not_allowed"
           : code === JOB.ipNotAllowed || includes(message, "ip not allowed")
             ? "ip_not_allowed"

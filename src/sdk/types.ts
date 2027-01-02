@@ -395,6 +395,30 @@ export interface RunTaskOptions
   onAccepted?: ((task: CreatedTask) => void | Promise<void>) | undefined;
 }
 
+/**
+ * Where a batch row stands:
+ * - `succeeded`: done; `task` holds the result.
+ * - `failed`: the task ended `failed`, `expired` or `canceled`; see `task.state`.
+ * - `accepted`: the task exists and is billed normally, but the wait for it stopped early.
+ * - `unknown`: the create was sent and its answer was lost, so the task may exist.
+ * - `refused`: the create was refused; nothing was created.
+ * - `not_started`: nothing was sent.
+ */
+export type BatchRowStatus = "succeeded" | "failed" | "accepted" | "unknown" | "refused" | "not_started";
+
+/** One row of a batch that did not finish cleanly. */
+export interface BatchRow {
+  /** Position in the input, from 0. */
+  index: number;
+  status: BatchRowStatus;
+  /** The key of the row's latest attempt. */
+  idempotencyKey: string;
+  taskId?: string | undefined;
+  /** The final record, for `succeeded` and `failed`. */
+  task?: TaskRecord | undefined;
+  error?: unknown;
+}
+
 export interface StreamTaskInput {
   model: string;
   input?: Record<string, unknown> | undefined;

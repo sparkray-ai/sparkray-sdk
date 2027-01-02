@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Errors say how to recover a paid task. `taskId` and `idempotencyKey` are set on everything `run()`
+  throws after the task was accepted (401, 403, lost connection, timeout, abort, unreadable response,
+  failed task, an error from your callback). A failed `createTask()` or `retryTask()` carries the key
+  it sent, including a generated one, and `outcomeUnknown`: `true` when the task may exist.
+- `verifyWebhook()` and `verifyWebhookRequest()` accept `billing.low_balance` and `budget.threshold`,
+  with the types `WebhookLowBalanceEvent`, `WebhookBudgetThresholdEvent`, `WebhookBillingEvent` and
+  `AnyWebhookEvent`, and `WEBHOOK_BILLING_EVENTS`. Other unknown events are still rejected.
+- `runBatch()` reports every row on the error it throws (`batchRows`) and takes `retryFailed` to create
+  a new paid task for each row that had failed. Off by default.
+- `SparkRayEmailNotVerifiedError` and `SparkRayModelUnavailableError`, both `SparkRayPermissionError`.
+
+### Changed
+
+- `runBatch()` keeps going when a row's task fails; before, one failed row stopped the batch for good.
+  It still throws at the end, and row keys are unchanged.
+- An abort or a callback error thrown by `run()` or `runBatch()`, or by `createTask()` or `retryTask()`
+  once the request was sent, is now a copy of the same class with your original error as its `cause`.
+  Check `error.name`, `instanceof` or `signal.aborted` rather than `error === signal.reason`.
+- The default TypeScript type of a verified webhook is still a task or test event, so existing handlers
+  compile unchanged. Pass `AnyWebhookEvent` as the type argument if your endpoint subscribes to the
+  billing events.
+
+### Fixed
+
+- A 402 with the code `insufficient_balance` is a `SparkRayInsufficientBalanceError` whatever its
+  message says.
+- A 403 for an unverified email or for a model the account cannot use no longer says that the key
+  lacks a permission.
+
 ## 0.2.1 — 2026-12-26
 
 ### Changed

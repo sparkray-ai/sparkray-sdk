@@ -10,6 +10,7 @@ import { requireIdentifier } from "./identifiers.js";
 import { MAX_API_RESPONSE_BYTES, describeForeignBody, readResponseText } from "./response-body.js";
 import { evaluateQuote, normalizeMaxCost } from "./spend-guard.js";
 import { openTaskStream, type TaskStream } from "./stream.js";
+import { SubmissionTrace, afterAcceptance, createFailed, whileWaiting } from "./submission.js";
 import { isTerminal, normalizeCreatedTask, normalizeTaskList, normalizeTaskRecord } from "./tasks.js";
 import { parseUsdNanos } from "./money.js";
 export { MAX_API_RESPONSE_BYTES } from "./response-body.js";
@@ -107,6 +108,8 @@ interface RequestConfiguration {
   capability?: string | undefined;
   /** Set for the quote endpoint, where 503 means pricing is unavailable. */
   quote?: boolean | undefined;
+  /** Set for a create: records what each attempt proves about the task. */
+  trace?: SubmissionTrace | undefined;
 }
 
 interface ApiResult<T> {
@@ -698,24 +701,31 @@ export class SparkRayClient {
    *
    * An `Idempotency-Key` is always sent - generated when not given - and reused for every
    * automatic retry, so a lost response never creates a second task. The key is returned on the
-   * result.
+   * result, and on the error when the create fails; `outcomeUnknown` on that error says whether the
+   * task may exist.
    */
   async createTask(payload: CreateTaskInput, options: CreateTaskOptions = {}): Promise<CreatedTask> {
     const body = taskBody(payload);
     const idempotencyKey = this.idempotencyKey(options.idempotencyKey);
-    const result = await this.apiCall<unknown>("POST", "/tasks", {
-      surface: "unified",
-      body,
-      headers: { "Idempotency-Key": idempotencyKey },
-      retryable: true,
-      signal: options.signal,
-      capability: "run_models",
-    });
-    return normalizeCreatedTask(result.data, {
-      idempotencyKey,
-      requestId: result.requestId,
-      model: body.model as string,
-    });
+    const trace = new SubmissionTrace(idempotencyKey, payload.expectedCost);
+    try {
+      const result = await this.apiCall<unknown>("POST", "/tasks", {
+        surface: "unified",
+        body,
+        headers: { "Idempotency-Key": idempotencyKey },
+        retryable: true,
+        signal: options.signal,
+        capability: "run_models",
+        trace,
+      });
+      return normalizeCreatedTask(result.data, {
+        idempotencyKey,
+        requestId: result.requestId,
+        model: body.model as string,
+      });
+    } catch (error) {
+      throw createFailed(error, trace, options.signal);
+    }
   }
 
   /**
@@ -763,20 +773,26 @@ export class SparkRayClient {
    */
   async retryTask(taskId: string, options: RetryTaskOptions = {}): Promise<CreatedTask> {
     const idempotencyKey = this.idempotencyKey(options.idempotencyKey, 200);
-    const result = await this.apiCall<unknown>("POST", "/jobs/retry", {
-      surface: "job",
-      body: {
-        taskId: requireIdentifier(taskId, "taskId"),
-        ...(options.expectedCost === undefined
-          ? {}
-          : { expectedCost: requirePositiveDecimal(options.expectedCost, "expectedCost") }),
-      },
-      headers: { "Idempotency-Key": idempotencyKey },
-      retryable: true,
-      signal: options.signal,
-      capability: "run_models",
-    });
-    return normalizeCreatedTask(result.data, { idempotencyKey, requestId: result.requestId });
+    const trace = new SubmissionTrace(idempotencyKey, options.expectedCost);
+    try {
+      const result = await this.apiCall<unknown>("POST", "/jobs/retry", {
+        surface: "job",
+        body: {
+          taskId: requireIdentifier(taskId, "taskId"),
+          ...(options.expectedCost === undefined
+            ? {}
+            : { expectedCost: requirePositiveDecimal(options.expectedCost, "expectedCost") }),
+        },
+        headers: { "Idempotency-Key": idempotencyKey },
+        retryable: true,
+        signal: options.signal,
+        capability: "run_models",
+        trace,
+      });
+      return normalizeCreatedTask(result.data, { idempotencyKey, requestId: result.requestId });
+    } catch (error) {
+      throw createFailed(error, trace, options.signal);
+    }
   }
 
   /**
@@ -843,7 +859,7 @@ export class SparkRayClient {
           pollAfterMs = polled.pollAfterMs;
         } catch (error) {
           if (deadline.signal.aborted) throw abortError(deadline.signal);
-          if (!isTransientPollError(error)) throw error;
+          if (!isTransientPollError(error)) throw whileWaiting(error, id);
           hadTransientError = true;
           consecutiveErrors += 1;
           if (
@@ -920,6 +936,10 @@ export class SparkRayClient {
    * {@link createGuardedTask}); pass `maxCostUsd` to set a ceiling and `confirm` to ask a human.
    * Resolves with the succeeded task; `failed` / `expired` / `canceled` raise
    * `SparkRayTaskFailedError`, and a local timeout raises `SparkRayWaitTimeoutError` with the ID.
+   *
+   * Once the task is accepted, whatever this throws carries `taskId` and `idempotencyKey`: a lost
+   * connection, a 401, a failing callback, or an abort. An abort or a callback error is thrown as a
+   * new error of the same class, with yours as its `cause`.
    */
   async run(payload: Omit<CreateTaskInput, "expectedCost">, options: RunTaskOptions = {}): Promise<TaskRecord> {
     validateWaitOptions(options);
@@ -930,32 +950,36 @@ export class SparkRayClient {
       ...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
       signal: options.signal,
     });
-    if (options.onAccepted) {
-      const accepted = task;
-      const guard = deadlineSignal(
-        options.timeoutMs === undefined ? DEFAULT_WAIT_TIMEOUT_MS : options.timeoutMs - (this.now() - startedAt),
-        options.signal,
-        () => new SparkRayWaitTimeoutError(accepted.taskId, options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-      );
-      try {
-        await waitForCallback(() => options.onAccepted!(accepted), guard.signal);
-      } finally {
-        guard.dispose();
+    try {
+      if (options.onAccepted) {
+        const accepted = task;
+        const guard = deadlineSignal(
+          options.timeoutMs === undefined ? DEFAULT_WAIT_TIMEOUT_MS : options.timeoutMs - (this.now() - startedAt),
+          options.signal,
+          () => new SparkRayWaitTimeoutError(accepted.taskId, options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+        );
+        try {
+          await waitForCallback(() => options.onAccepted!(accepted), guard.signal);
+        } finally {
+          guard.dispose();
+        }
       }
+      let timeoutMs: number | undefined;
+      if (options.timeoutMs !== undefined) {
+        timeoutMs = options.timeoutMs - (this.now() - startedAt);
+        if (timeoutMs <= 0) throw new SparkRayWaitTimeoutError(task.taskId, options.timeoutMs);
+      }
+      return await this.waitForTask(task.taskId, {
+        ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
+        ...(options.maxIntervalMs === undefined ? {} : { maxIntervalMs: options.maxIntervalMs }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(options.onUpdate === undefined ? {} : { onUpdate: options.onUpdate }),
+        signal: options.signal,
+        throwOnFailure: true,
+      });
+    } catch (error) {
+      throw afterAcceptance(error, task, options.signal);
     }
-    let timeoutMs: number | undefined;
-    if (options.timeoutMs !== undefined) {
-      timeoutMs = options.timeoutMs - (this.now() - startedAt);
-      if (timeoutMs <= 0) throw new SparkRayWaitTimeoutError(task.taskId, options.timeoutMs);
-    }
-    return await this.waitForTask(task.taskId, {
-      ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
-      ...(options.maxIntervalMs === undefined ? {} : { maxIntervalMs: options.maxIntervalMs }),
-      ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      ...(options.onUpdate === undefined ? {} : { onUpdate: options.onUpdate }),
-      signal: options.signal,
-      throwOnFailure: true,
-    });
   }
 
   /* ------------------------------------------------------------------------------- streaming */
@@ -1182,6 +1206,7 @@ export class SparkRayClient {
       configuration.retryable ?? false,
       configuration.signal,
       configuration.timeoutMs,
+      configuration.trace,
     );
     return this.parseResponse<T>(response, text, {
       surface: configuration.surface,
@@ -1352,11 +1377,12 @@ export class SparkRayClient {
     retryable: boolean,
     signal?: AbortSignal,
     timeoutMs?: number,
+    trace?: SubmissionTrace,
   ): Promise<{ response: Response; text: string }> {
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       try {
-        const result = await this.fetchAttempt(url, init, signal, timeoutMs);
+        const result = await this.fetchAttempt(url, init, signal, timeoutMs, trace);
         const { response, text } = result;
         if (!retryable || !RETRYABLE_STATUSES.has(response.status) || attempt === this.maxRetries) {
           return result;
@@ -1384,22 +1410,29 @@ export class SparkRayClient {
     init: RequestInit,
     signal?: AbortSignal,
     timeoutMs: number = this.timeoutMs,
+    trace?: SubmissionTrace,
   ): Promise<{ response: Response; text: string }> {
     const controller = new AbortController();
     const onAbort = (): void => controller.abort(signal?.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(new SparkRayTimeoutError(timeoutMs)), timeoutMs);
+    let inFlight = false;
     try {
       if (signal?.aborted) controller.abort(signal.reason);
       controller.signal.throwIfAborted();
+      inFlight = true;
+      if (trace) trace.sent = true;
       const response = await this.transport(url, { ...init, signal: controller.signal });
+      trace?.accepted(response);
       const text = await readResponseText(
         response,
         controller.signal,
         () => new SparkRayTransportError(`API response exceeded ${MAX_API_RESPONSE_BYTES} bytes`),
       );
+      trace?.answered(response.status);
       return { response, text };
     } catch (error) {
+      if (trace && inFlight) trace.unknown = true;
       if (signal?.aborted) {
         throw signal.reason instanceof Error
           ? signal.reason

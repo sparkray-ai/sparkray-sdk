@@ -169,17 +169,42 @@ you contact support. From the example:
 | --- | --- |
 | `SparkRayAuthenticationError` (401) | The key is missing, wrong, revoked or expired. |
 | `SparkRayPermissionError` (403) | `kind` is `model_not_allowed`, `ip_not_allowed`, `missing_capability` (the message names the permission) or `forbidden`. Topping up does not help. |
+| `SparkRayEmailNotVerifiedError` (403) | Verify the account's email address. A `SparkRayPermissionError`, but the key is not the cause. |
+| `SparkRayModelUnavailableError` (403) | The account cannot use this model. A `SparkRayPermissionError`, but the key is not the cause. |
 | `SparkRayInsufficientBalanceError`, `SparkRaySpendCapExceededError` (402) | Nothing was created. Add funds or raise the cap. |
 | `SparkRayPriceChangedError` (409) | The reservation would exceed `expectedCost`. Nothing was created. Quote again. |
 | `SparkRayIdempotencyConflictError` (409) | The idempotency key was used for a different request. Use a new key. |
 | `SparkRayRateLimitError` (429) | Back off; `retryAfterSeconds` is set when the server sent `Retry-After`. |
 | `SparkRayConcurrencyLimitError` (429) | Too many active tasks. Wait for one to finish. |
-| `SparkRayPricingUnavailableError` (503) | Pricing is temporarily unavailable; nothing was created. Retry later. |
+| `SparkRayPricingUnavailableError` (503) | Pricing is temporarily unavailable. From a quote, nothing was created; from a create, check `outcomeUnknown` (below). |
 | `SparkRayNotFoundError` (404), `SparkRayGoneError` (410), `SparkRayServerError` (5xx) | As named. |
 | `SparkRayQuoteUnusableError`, `SparkRayBudgetExceededError`, `SparkRaySpendDeclinedError` | Raised locally by the spend guard. Nothing was created. |
 | `SparkRayWaitTimeoutError` | The local wait ended; `taskId` is set. The task keeps running and is billed normally. Resume polling; do not resubmit. |
 | `SparkRayTaskFailedError` | The task ended `failed`, `expired` or `canceled`; see `errorCode`, `errorMessage`, `settled`, `cost`. |
 | `SparkRayTransportError`, `SparkRayTimeoutError` | The request did not complete. |
+
+### Recover a task instead of paying twice
+
+Every error also says what is known about the paid task:
+
+- `taskId` is set: the task exists and is billed normally. Call `client.waitForTask(error.taskId)`.
+  `run()` sets it on everything it throws after acceptance, including a 401, a lost connection, an
+  abort, or an error from your own callback.
+- `outcomeUnknown` is `true`: the create was sent and its answer was lost. Send the same request
+  again, unchanged, with `error.idempotencyKey`. The message names the `expectedCost` to repeat.
+- `outcomeUnknown` is `false`: the create was refused and nothing was created.
+
+```js
+try {
+  return await client.run(request, { maxCostUsd });
+} catch (error) {
+  if (error.taskId && !(error instanceof SparkRayTaskFailedError)) return client.waitForTask(error.taskId);
+  throw error;
+}
+```
+
+An abort is still an `AbortError`. It arrives as a copy that carries the task, with your
+`signal.reason` as its `cause`.
 
 Automatic retries (default 2, exponential backoff with jitter from 0.5 s up to 8 s, `Retry-After`
 honored up to 60 s):
@@ -187,8 +212,8 @@ honored up to 60 s):
 - Reads, quotes and purges are retried on network errors, 429 and 5xx.
 - Every create and retry sends an `Idempotency-Key` (generated if you do not pass one) and reuses
   that same key for its automatic retries, so a lost response never creates a second task. The key
-  is returned as `idempotencyKey`; to recover after a crash, call again with the same key and the
-  same request. The server returns the original task.
+  is returned as `idempotencyKey`, on the result or on the error; to recover after a crash, call
+  again with the same key and the same request. The server returns the original task.
 - 400, 401, 402, 403, 404 and 409 are never retried, nor is "too many active tasks".
 - Streams are never retried: a retry would be a second paid request.
 
@@ -300,6 +325,21 @@ Tests never call the real API. See [CHANGELOG.md](CHANGELOG.md) for changes and
 `await client.runBatch([{ model, input }], { maxTotalCostUsd: "1.25", concurrency: 4 })`
 quotes all rows and checks their combined worst case before creating anything. It returns
 successful tasks in input order. Persist IDs with `onAccepted(task, index)` for recovery.
-The ordered manifest and optional `batchId` determine replay keys. Change the ID only for
-a new paid batch. Use `await client.downloadOutputs(task, "./out")` for available files.
+
+A task that fails affects only its own row; the others still run. A refused or lost create, or an
+abort, stops new rows from starting. When any row did not succeed, `runBatch` throws the first such
+row's error, and `error.batchRows` lists every row with its `status`, `taskId`, `idempotencyKey` and,
+once finished, its `task`:
+
+```js
+const done = error.batchRows.filter((row) => row.status === "succeeded").map((row) => row.task);
+```
+
+Running the same batch again returns the rows that already succeeded without paying for them again. If
+a price has changed since, the server refuses the repeated create (409) and creates nothing.
+Add `retryFailed: true` to also create a new paid task for each row that had failed.
+
+The ordered rows and optional `batchId` determine the keys, so changing any row gives every row
+a new key and pays for all of them again. To fix one row, run that row as its own batch. Change the
+ID only for a new paid batch. Use `await client.downloadOutputs(task, "./out")` for available files.
 This streams into new private files and returns their paths. Existing files are never replaced.

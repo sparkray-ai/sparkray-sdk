@@ -312,7 +312,9 @@ void test("job-surface business codes map to the same classes and keep reason an
       assert.ok(error instanceof SparkRayApiError);
       assert.equal(error.status, status);
       assert.equal(error.code, code);
-      assert.equal(error.message, msg);
+      // A 5xx on a create leaves the outcome open, so the message goes on to say how to recover.
+      if (status >= 500) assert.ok(error.message.startsWith(`${msg}. `), error.message);
+      else assert.equal(error.message, msg);
       assert.equal(error.requestId, "req_job");
       assert.equal(error.reason, reason);
       assert.equal(error.dialect, "job");
