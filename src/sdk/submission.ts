@@ -1,13 +1,27 @@
-import { SparkRayError, SparkRayTaskFailedError, SparkRayWaitTimeoutError } from "./errors.js";
-import type { BatchRow } from "./types.js";
+import {
+  SparkRayApiError,
+  SparkRayConflictError,
+  SparkRayError,
+  SparkRayTaskFailedError,
+  SparkRayTransportError,
+  SparkRayWaitTimeoutError,
+} from "./errors.js";
+import type { BatchRow, CreatedTask } from "./types.js";
+
+/** What an abort is thrown as. A reason that is not an Error becomes the cause of one. */
+export function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new SparkRayTransportError("operation canceled", { cause: signal.reason });
+}
 
 /**
  * What is known about one create across all of its attempts. Once a single attempt ends without a
  * clear answer, a later 429 or 4xx does not prove that nothing was created.
  */
 export class SubmissionTrace {
-  /** At least one attempt reached the transport. */
-  sent = false;
+  /** How many attempts reached the transport. */
+  attempts = 0;
   /** At least one attempt may have been accepted. */
   unknown = false;
   /** The ID of an accepted task whose response body could not be used. */
@@ -28,6 +42,21 @@ export class SubmissionTrace {
     const id = response.ok ? response.headers.get("x-sparkray-task-id") : null;
     if (id !== null && /^[\w-]{1,128}$/.test(id)) this.taskId = id;
   }
+}
+
+const firstAnswers = new WeakSet<CreatedTask>();
+
+/** Remember a task that came back on the first request of its create. */
+export function noteFirstAnswer(task: CreatedTask, trace: SubmissionTrace): void {
+  if (trace.attempts === 1) firstAnswers.add(task);
+}
+
+/**
+ * True when the create was answered by its first request. If that answer already names an ended task,
+ * the task is from an earlier call. After a retry it may be one that this call created a moment ago.
+ */
+export function isFirstAnswer(task: CreatedTask): boolean {
+  return firstAnswers.has(task);
 }
 
 interface SubmissionFields {
@@ -80,7 +109,7 @@ function withDetails(error: Error, fields: SubmissionFields, note: string, signa
 
 /** An error raised while creating a task, with the key that was sent and whether it may exist. */
 export function createFailed(error: unknown, trace: SubmissionTrace, signal: AbortSignal | undefined): unknown {
-  if (!trace.sent || !(error instanceof Error)) return error;
+  if (trace.attempts === 0 || !(error instanceof Error)) return error;
   const { idempotencyKey, expectedCost, taskId } = trace;
   if (taskId !== undefined) return afterAcceptance(error, { taskId, idempotencyKey }, signal);
   const request = expectedCost === undefined ? "unchanged" : `unchanged, including expectedCost ${expectedCost},`;
@@ -94,13 +123,40 @@ export function createFailed(error: unknown, trace: SubmissionTrace, signal: Abo
   );
 }
 
+/**
+ * An error raised by a paid prompt rewrite. Its key behaves differently from a task's: it returns a
+ * finished rewrite again, but answers 409 while the first one runs and after it failed.
+ */
+export function rewriteFailed(error: unknown, trace: SubmissionTrace, signal: AbortSignal | undefined): unknown {
+  if (trace.attempts === 0 || !(error instanceof Error)) return error;
+  const { idempotencyKey } = trace;
+  const reason = error instanceof SparkRayApiError ? error.reason : undefined;
+  // These two are 503s, but they say for certain that nothing was charged.
+  const unknown = trace.unknown && reason !== "ENHANCEMENT_FAILED" && reason !== "ENHANCEMENT_UNAVAILABLE";
+  let note = "";
+  if (unknown) {
+    note = `The rewrite may already be done and charged. Send the same request again with idempotency key ${idempotencyKey}: a finished rewrite is returned without a second charge, and a 409 means it is still running or it failed without a charge.`;
+  } else if (reason === "ENHANCEMENT_FAILED" || reason === "CONTENT_REJECTED") {
+    note = "Use a new idempotency key to try again.";
+  } else if (error instanceof SparkRayConflictError) {
+    note = `A rewrite with idempotency key ${idempotencyKey} is still running, or it failed without a charge. If it failed, use a new key to try again.`;
+  }
+  return withDetails(error, { idempotencyKey, outcomeUnknown: unknown }, note, signal);
+}
+
 /** An error raised after a task was accepted, with what is needed to pick that task up again. */
 export function afterAcceptance(
-  error: unknown,
+  thrown: unknown,
   task: { taskId: string; idempotencyKey: string },
   signal: AbortSignal | undefined,
-): unknown {
-  if (!(error instanceof Error)) return error;
+): Error {
+  // Only an abort reason or a callback can be something other than an Error, which cannot carry an ID.
+  const error =
+    thrown instanceof Error
+      ? thrown
+      : signal?.aborted && thrown === signal.reason
+        ? abortError(signal)
+        : new SparkRayTransportError("callback failed", { cause: thrown });
   // These two already name the task and say what to do with it.
   const explained = error instanceof SparkRayWaitTimeoutError || error instanceof SparkRayTaskFailedError;
   return withDetails(

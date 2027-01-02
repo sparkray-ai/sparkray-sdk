@@ -335,3 +335,77 @@ void test("402 and 403 are classified by code first and never retried", async ()
     if (kind === "forbidden") assert.doesNotMatch(error.message, /lacks the .* permission/);
   }
 });
+
+void test("run() aborted with a plain value right after acceptance still reports the task", async () => {
+  for (const point of ["onAccepted", "onUpdate"] as const) {
+    const { client } = api({ create: [accepted()], poll: [record("running")] });
+    const controller = new AbortController();
+    const error = await thrownBy(() =>
+      client.run(payload, { signal: controller.signal, [point]: () => controller.abort("stop") }),
+    );
+    assert.ok(error instanceof SparkRayTransportError, point);
+    assert.equal(error.cause, "stop");
+    assert.equal(error.taskId, "sr_1");
+    assert.equal(error.idempotencyKey, "generated-key");
+  }
+});
+
+void test("a failed enhancePrompt() keeps its key and says what sending it again would do", async () => {
+  const job = (status: number, code: number, msg: string, reason?: string): Response =>
+    Response.json({ code, msg, data: reason === undefined ? null : { reason } }, { status });
+  const replay = /may already be done and charged.*idempotency key generated-key.*without a second charge/;
+  const cases: Array<[string, Reply, boolean, RegExp, RegExp | undefined]> = [
+    ["lost connection", new TypeError("fetch failed"), true, replay, undefined],
+    ["unreadable answer", new Response("<html>", { status: 200 }), true, replay, undefined],
+    ["unsettled", job(503, 50300, "could not settle prompt enhancement"), true, replay, undefined],
+    [
+      "failed and refunded",
+      job(503, 50302, "Prompt enhancement failed. You were not charged.", "ENHANCEMENT_FAILED"),
+      false,
+      /You were not charged\. Use a new idempotency key to try again\.$/,
+      /may already/,
+    ],
+    [
+      "not available",
+      job(503, 50300, "prompt enhancement is unavailable", "ENHANCEMENT_UNAVAILABLE"),
+      false,
+      /^prompt enhancement is unavailable$/,
+      undefined,
+    ],
+    [
+      "declined",
+      job(400, 40000, "This prompt could not be enhanced. You were not charged.", "CONTENT_REJECTED"),
+      false,
+      /Use a new idempotency key/,
+      /may already/,
+    ],
+    [
+      "the key has no finished rewrite",
+      job(409, 40900, "request does not match the saved operation", "CONFLICT"),
+      false,
+      /generated-key is still running, or it failed without a charge/,
+      undefined,
+    ],
+    ["low balance", job(402, 40201, "insufficient balance to enhance prompt"), false, /enhance prompt$/, undefined],
+  ];
+  for (const [label, reply, unknown, says, never] of cases) {
+    const { client, creates } = api({ create: [reply] }, { maxRetries: 2 });
+    const error = await thrownBy(() => client.enhancePrompt({ prompt: "sun" }));
+    assert.equal(creates.length, 1, `${label}: a paid rewrite is not retried`);
+    assert.equal(creates[0]!.key, "generated-key");
+    assert.equal(error.idempotencyKey, "generated-key", label);
+    assert.equal(error.outcomeUnknown, unknown, label);
+    assert.equal(error.taskId, undefined);
+    assert.match(error.message, says, label);
+    assert.doesNotMatch(error.message, /that task|expectedCost/, label);
+    if (never) assert.doesNotMatch(error.message, never, label);
+  }
+  const controller = new AbortController();
+  const { client } = api({ create: [hang] });
+  const pending = thrownBy(() => client.enhancePrompt({ prompt: "sun" }, { signal: controller.signal }));
+  setImmediate(() => controller.abort());
+  const canceled = await pending;
+  assert.equal(canceled.name, "AbortError");
+  assert.equal(canceled.idempotencyKey, "generated-key");
+  assert.equal(canceled.outcomeUnknown, true);
+});

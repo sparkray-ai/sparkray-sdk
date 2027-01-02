@@ -7,12 +7,15 @@
 - Errors say how to recover a paid task. `taskId` and `idempotencyKey` are set on everything `run()`
   throws after the task was accepted (401, 403, lost connection, timeout, abort, unreadable response,
   failed task, an error from your callback). A failed `createTask()` or `retryTask()` carries the key
-  it sent, including a generated one, and `outcomeUnknown`: `true` when the task may exist.
+  it sent, including a generated one, and `outcomeUnknown`: `true` when this call may have made the
+  task, `false` when it did not. Earlier calls with the same key are not covered.
+- A failed `enhancePrompt()` carries the same two fields, and its message says how the key behaves.
 - `verifyWebhook()` and `verifyWebhookRequest()` accept `billing.low_balance` and `budget.threshold`,
   with the types `WebhookLowBalanceEvent`, `WebhookBudgetThresholdEvent`, `WebhookBillingEvent` and
   `AnyWebhookEvent`, and `WEBHOOK_BILLING_EVENTS`. Other unknown events are still rejected.
 - `runBatch()` reports every row on the error it throws (`batchRows`) and takes `retryFailed` to create
-  a new paid task for each row that had failed. Off by default.
+  a new paid task for each row that had failed in an earlier run, at most one per row and call. Off by
+  default.
 - `SparkRayEmailNotVerifiedError` and `SparkRayModelUnavailableError`, both `SparkRayPermissionError`.
 
 ### Changed
@@ -22,6 +25,9 @@
 - An abort or a callback error thrown by `run()` or `runBatch()`, or by `createTask()` or `retryTask()`
   once the request was sent, is now a copy of the same class with your original error as its `cause`.
   Check `error.name`, `instanceof` or `signal.aborted` rather than `error === signal.reason`.
+- Aborting with a value that is not an `Error` always throws a `SparkRayTransportError` with that value
+  as its `cause`. Before, some calls threw the bare value, which could not carry a task ID. The same goes
+  for a `runBatch()` callback that throws such a value.
 - The default TypeScript type of a verified webhook is still a task or test event, so existing handlers
   compile unchanged. Pass `AnyWebhookEvent` as the type argument if your endpoint subscribes to the
   billing events.

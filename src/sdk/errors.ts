@@ -46,8 +46,9 @@ export class SparkRayError extends Error {
   /** The key the create was sent with, including a generated one. */
   declare readonly idempotencyKey?: string | undefined;
   /**
-   * Set when a create failed. `true`: the task may exist, so send the same request again unchanged
-   * with `idempotencyKey`. `false`: every attempt was refused and nothing was created.
+   * Set when a create or a paid rewrite failed. `true`: this call may have made and paid for it, so
+   * send the same request again unchanged with `idempotencyKey`. `false`: this call made nothing. It
+   * does not cover earlier calls with the same key: if one of those was `true`, it still is.
    */
   declare readonly outcomeUnknown?: boolean | undefined;
   /** Set on the error `runBatch` throws: every row, in input order. Not enumerable. */

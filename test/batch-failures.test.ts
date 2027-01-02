@@ -8,6 +8,7 @@ import {
   SparkRayError,
   SparkRayInsufficientBalanceError,
   SparkRayTaskFailedError,
+  SparkRayTransportError,
   type BatchRow,
 } from "../src/index.js";
 
@@ -25,10 +26,12 @@ interface StoredTask {
  * The server's rules that matter here: one task per idempotency key, a replay returns that task as
  * it is now, a different body under the same key is a conflict, and only success is charged.
  */
-function server() {
+function server(maxRetries = 0) {
   const byKey = new Map<string, StoredTask>();
   const outcomes = new Map<string, string>();
   const refusals = new Map<string, () => Response>();
+  /** Prompts whose create is saved as a failed task but answered with a 503. */
+  const rejected = new Set<string>();
   const state = { held: new Set<string>(), onPoll: undefined as ((task: StoredTask) => void) | undefined };
   const transport: typeof fetch = async (input, init = {}) => {
     const url = String(input);
@@ -43,6 +46,10 @@ function server() {
         if (refuse) return refuse();
         task = { id: `sr_${byKey.size + 1}`, prompt, state: "queued", body };
         byKey.set(key, task);
+        if (rejected.has(prompt)) {
+          task.state = "failed";
+          return Response.json({ error: { message: "could not start the task" } }, { status: 503 });
+        }
       } else if (task.body !== body) {
         return Response.json(
           { error: { message: "use a new idempotency key for a different request" } },
@@ -60,6 +67,7 @@ function server() {
     state,
     outcomes,
     refusals,
+    rejected,
     keys: () => [...byKey.keys()],
     created: () => byKey.size,
     chargedUsd: () =>
@@ -68,13 +76,13 @@ function server() {
       apiKey: "sk-sr-test_0000",
       apiBaseUrl: "http://127.0.0.1:4015",
       fetch: transport,
-      maxRetries: 0,
+      maxRetries,
       sleep: () => new Promise((resolve) => setTimeout(resolve, 1)),
     }),
   };
 }
 
-async function failure(run: Promise<unknown>): Promise<Error & { batchRows?: readonly BatchRow[] }> {
+async function failure(run: Promise<unknown>): Promise<Error & Partial<SparkRayError>> {
   try {
     await run;
   } catch (error) {
@@ -203,4 +211,59 @@ void test("a task failure earlier in the list does not hide an abort", { timeout
   assert.deepEqual(statuses(error), ["failed", "accepted", "accepted", "not_started"]);
   for (const row of error.batchRows!.slice(1, 3)) assert.equal((row.error as SparkRayError).taskId, row.taskId);
   assert.equal("batchRows" in (controller.signal.reason as object), false);
+});
+
+void test("retryFailed creates at most one task per row, even when the create itself fails and is retried", async () => {
+  const api = server(2);
+  const rows = prompts("r1", "r2");
+  api.rejected.add("r1");
+  const redo = { ...options, retryFailed: true };
+  for (const expected of [1, 2, 3]) {
+    const error = await failure(api.client.runBatch(rows, redo));
+    assert.ok(error instanceof SparkRayTaskFailedError);
+    assert.deepEqual(statuses(error), ["failed", "succeeded"]);
+    const own = api.keys().filter((key) => key.startsWith(batchRowKey(batchIdentity(rows), 0)));
+    assert.equal(own.length, expected, "the task that this call made is not mistaken for an older one");
+    assert.equal(error.batchRows![0]!.idempotencyKey, own.at(-1));
+  }
+  api.rejected.clear();
+  assert.equal((await api.client.runBatch(rows, redo)).length, 2);
+  assert.equal(api.created(), 5);
+});
+
+void test("aborting with a plain value still reports the accepted task", async () => {
+  for (const when of ["callback", "poll"] as const) {
+    const api = server();
+    const controller = new AbortController();
+    const stop = () => controller.abort("stop");
+    if (when === "poll") api.state.onPoll = stop;
+    const error = await failure(
+      api.client.runBatch(prompts("r1", "r2"), {
+        ...options,
+        concurrency: 1,
+        signal: controller.signal,
+        ...(when === "callback" ? { onAccepted: stop } : {}),
+      }),
+    );
+    assert.ok(error instanceof SparkRayTransportError, when);
+    assert.equal(error.cause, "stop");
+    assert.equal(error.taskId, "sr_1");
+    assert.equal(error.idempotencyKey, error.batchRows![0]!.idempotencyKey);
+    assert.deepEqual(statuses(error), ["accepted", "not_started"]);
+  }
+});
+
+void test("a batch callback that throws a plain value still reports the accepted task", async () => {
+  const api = server();
+  const error = await failure(
+    api.client.runBatch(prompts("r1"), {
+      ...options,
+      onAccepted: () => {
+        throw "disk full";
+      },
+    }),
+  );
+  assert.ok(error instanceof SparkRayTransportError);
+  assert.equal(error.cause, "disk full");
+  assert.equal(error.taskId, "sr_1");
 });

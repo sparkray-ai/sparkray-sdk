@@ -6,7 +6,7 @@ import type { SparkRayClient } from "./client.js";
 import { compareUsd, formatUsdNanos } from "./money.js";
 import { SparkRayTaskFailedError, type SparkRayError } from "./errors.js";
 import { evaluateQuote, normalizeMaxCost } from "./spend-guard.js";
-import { afterAcceptance, batchFailed } from "./submission.js";
+import { abortError, afterAcceptance, batchFailed, isFirstAnswer } from "./submission.js";
 import { collectOutputFiles, isTerminal } from "./tasks.js";
 import type {
   BatchRow,
@@ -28,7 +28,9 @@ export interface RunBatchOptions extends BatchOptions, Omit<WaitForTaskOptions, 
   onAccepted?: (task: CreatedTask, index: number) => void | Promise<void>;
   /**
    * Create a new paid task for each row whose earlier task already ended `failed`, `expired` or
-   * `canceled`. Rows that succeeded or are still running are never created again. Default false.
+   * `canceled`. Rows that succeeded or are still running are never created again, and a task that
+   * fails during this call is reported, not repeated: one call creates at most one task per row.
+   * Default false.
    */
   retryFailed?: boolean | undefined;
 }
@@ -127,6 +129,9 @@ export async function quoteBatch(
  * refused or lost create, a failed read, an abort) stops new rows from starting, while rows already
  * accepted are still waited for. When any row did not succeed, this throws that row's own error -
  * the first in input order, or the abort when the caller aborted - with every row on `batchRows`.
+ *
+ * A row's `status` describes this call only. `refused` means this call created nothing for the row; if
+ * an earlier run lost its answer, that run's task may still exist.
  */
 export async function runBatch(
   client: SparkRayClient,
@@ -164,8 +169,9 @@ export async function runBatch(
       const task = await client.createTask({ model, input, expectedCost: amountUsd }, { idempotencyKey, signal });
       row.taskId = task.taskId;
       row.status = "accepted";
-      // A create answered with a finished task is a replay: that attempt ended in an earlier run.
-      const endedBefore = isTerminal(task) && task.state !== "succeeded";
+      // Only a first answer proves that the task ended in an earlier run. A retried create may be
+      // reading back the task that its own first request made.
+      const endedBefore = isFirstAnswer(task) && isTerminal(task) && task.state !== "succeeded";
       if (!options.retryFailed || !endedBefore || attempt === MAX_ROW_RETRIES) return task;
       delete row.taskId;
     }
@@ -233,7 +239,7 @@ export async function compareQuotes(
       const quote = await client.quoteTask({ model, input }, options);
       return { model, usdAmount: evaluateQuote(quote).amountUsd, unit: quote.unit ?? "" };
     } catch {
-      options.signal?.throwIfAborted();
+      if (options.signal?.aborted) throw abortError(options.signal);
       return { model, usdAmount: null, unit: null, error: "No usable USD quote for this input" };
     }
   });

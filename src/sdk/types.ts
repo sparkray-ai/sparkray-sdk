@@ -401,8 +401,8 @@ export interface RunTaskOptions
  * - `failed`: the task ended `failed`, `expired` or `canceled`; see `task.state`.
  * - `accepted`: the task exists and is billed normally, but the wait for it stopped early.
  * - `unknown`: the create was sent and its answer was lost, so the task may exist.
- * - `refused`: the create was refused; nothing was created.
- * - `not_started`: nothing was sent.
+ * - `refused`: this call's create was refused. An earlier run may still have made a task for the row.
+ * - `not_started`: this call sent nothing.
  */
 export type BatchRowStatus = "succeeded" | "failed" | "accepted" | "unknown" | "refused" | "not_started";
 

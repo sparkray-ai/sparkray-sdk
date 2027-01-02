@@ -187,24 +187,32 @@ you contact support. From the example:
 
 Every error also says what is known about the paid task:
 
-- `taskId` is set: the task exists and is billed normally. Call `client.waitForTask(error.taskId)`.
+- `taskId` is set: the task exists and is billed normally. Wait for it with `client.waitForTask()`.
   `run()` sets it on everything it throws after acceptance, including a 401, a lost connection, an
   abort, or an error from your own callback.
 - `outcomeUnknown` is `true`: the create was sent and its answer was lost. Send the same request
   again, unchanged, with `error.idempotencyKey`. The message names the `expectedCost` to repeat.
-- `outcomeUnknown` is `false`: the create was refused and nothing was created.
+- `outcomeUnknown` is `false`: this call created nothing. It does not cover earlier calls with the same
+  key. If one of those was `true`, its task may still exist, even if sending it again is now refused
+  with a 401 or 429. Keep that key and that request until you get the task back.
 
 ```js
 try {
-  return await client.run(request, { maxCostUsd });
+  return await client.run(request, { maxCostUsd, signal });
 } catch (error) {
-  if (error.taskId && !(error instanceof SparkRayTaskFailedError)) return client.waitForTask(error.taskId);
-  throw error;
+  const ended = error instanceof SparkRayTaskFailedError;
+  if (!error.taskId || ended || signal?.aborted) throw error; // after an abort, keep error.taskId for later
+  return client.waitForTask(error.taskId, { signal, throwOnFailure: true });
 }
 ```
 
 An abort is still an `AbortError`. It arrives as a copy that carries the task, with your
-`signal.reason` as its `cause`.
+`signal.reason` as its `cause`. If you abort with something that is not an `Error`, such as
+`abort("stop")`, you get a `SparkRayTransportError` with that value as its `cause`.
+
+`enhancePrompt()` also sets `idempotencyKey` and `outcomeUnknown`. Sending the same request again with
+that key returns a finished rewrite without a second charge. A 409 means the first one is still running
+or failed without a charge; after a failure, use a new key.
 
 Automatic retries (default 2, exponential backoff with jitter from 0.5 s up to 8 s, `Retry-After`
 honored up to 60 s):
@@ -337,7 +345,11 @@ const done = error.batchRows.filter((row) => row.status === "succeeded").map((ro
 
 Running the same batch again returns the rows that already succeeded without paying for them again. If
 a price has changed since, the server refuses the repeated create (409) and creates nothing.
-Add `retryFailed: true` to also create a new paid task for each row that had failed.
+Add `retryFailed: true` to also create a new paid task for each row that had failed in an earlier run.
+One call creates at most one task per row.
+
+A row's `status` is about this call. `refused` means this call created nothing for it; if an earlier run
+reported the row as `unknown`, that task may still exist, so do not change the row yet.
 
 The ordered rows and optional `batchId` determine the keys, so changing any row gives every row
 a new key and pays for all of them again. To fix one row, run that row as its own batch. Change the

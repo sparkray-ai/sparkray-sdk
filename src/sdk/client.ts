@@ -10,7 +10,15 @@ import { requireIdentifier } from "./identifiers.js";
 import { MAX_API_RESPONSE_BYTES, describeForeignBody, readResponseText } from "./response-body.js";
 import { evaluateQuote, normalizeMaxCost } from "./spend-guard.js";
 import { openTaskStream, type TaskStream } from "./stream.js";
-import { SubmissionTrace, afterAcceptance, createFailed, whileWaiting } from "./submission.js";
+import {
+  SubmissionTrace,
+  abortError,
+  afterAcceptance,
+  createFailed,
+  noteFirstAnswer,
+  rewriteFailed,
+  whileWaiting,
+} from "./submission.js";
 import { isTerminal, normalizeCreatedTask, normalizeTaskList, normalizeTaskRecord } from "./tasks.js";
 import { parseUsdNanos } from "./money.js";
 export { MAX_API_RESPONSE_BYTES } from "./response-body.js";
@@ -244,12 +252,6 @@ function bodySaysConcurrencyLimit(text: string): boolean {
   return isConcurrencyLimit(record.code ?? error?.code, message);
 }
 
-function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new SparkRayTransportError("operation canceled");
-}
-
 function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(abortError(signal));
   return new Promise((resolve, reject) => {
@@ -308,13 +310,13 @@ function deadlineSignal(timeoutMs: number, parent: AbortSignal | undefined, reas
 // A user callback may run asynchronously, but must not prevent the local wait from expiring or
 // being cancelled; no attempt is made to cancel the callback's own work.
 function waitForCallback(callback: () => void | Promise<void>, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted();
+  if (signal.aborted) return Promise.reject(abortError(signal));
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(abortError(signal));
     signal.addEventListener("abort", onAbort, { once: true });
     Promise.resolve()
       .then(() => {
-        signal.throwIfAborted();
+        if (signal.aborted) throw abortError(signal);
         return callback();
       })
       .then(
@@ -506,15 +508,26 @@ export class SparkRayClient {
     return this.parseResponse<PromptEnhanceOffer>(response, text, { surface: "job", method: "GET", path }).data;
   }
 
-  /** Paid rewrite. Reuse the key only to replay the same request. */
+  /**
+   * Paid rewrite, never retried automatically. A failure carries the `idempotencyKey` it was sent
+   * with, including a generated one, and `outcomeUnknown`. Reuse the key only for the same request:
+   * it returns the finished rewrite without charging again, and a 409 if the first one failed.
+   */
   async enhancePrompt(input: EnhancePromptInput, options: BillableRequestOptions = {}): Promise<EnhancedPrompt> {
     const { taskType, ...body } = input;
     if (!input.prompt.trim()) throw new TypeError("prompt is required");
-    return this.apiRequest("POST", "/prompts/enhance", {
-      surface: "job", capability: "run_models", signal: options.signal,
-      headers: { "Idempotency-Key": this.idempotencyKey(options.idempotencyKey) },
-      body: { ...body, task: taskType },
-    });
+    const idempotencyKey = this.idempotencyKey(options.idempotencyKey);
+    const trace = new SubmissionTrace(idempotencyKey);
+    try {
+      return await this.apiRequest("POST", "/prompts/enhance", {
+        surface: "job", capability: "run_models", signal: options.signal,
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: { ...body, task: taskType },
+        trace,
+      });
+    } catch (error) {
+      throw rewriteFailed(error, trace, options.signal);
+    }
   }
 
   /* -------------------------------------------------------------------------- service status */
@@ -718,11 +731,13 @@ export class SparkRayClient {
         capability: "run_models",
         trace,
       });
-      return normalizeCreatedTask(result.data, {
+      const task = normalizeCreatedTask(result.data, {
         idempotencyKey,
         requestId: result.requestId,
         model: body.model as string,
       });
+      noteFirstAnswer(task, trace);
+      return task;
     } catch (error) {
       throw createFailed(error, trace, options.signal);
     }
@@ -882,7 +897,7 @@ export class SparkRayClient {
             const task = fresh;
             await waitForCallback(() => options.onUpdate!(task), deadline.signal);
           }
-          deadline.signal.throwIfAborted();
+          if (deadline.signal.aborted) throw abortError(deadline.signal);
           if (isTerminal(fresh)) {
             if (options.throwOnFailure && fresh.state !== "succeeded") {
               throw new SparkRayTaskFailedError(fresh);
@@ -1421,7 +1436,7 @@ export class SparkRayClient {
       if (signal?.aborted) controller.abort(signal.reason);
       controller.signal.throwIfAborted();
       inFlight = true;
-      if (trace) trace.sent = true;
+      if (trace) trace.attempts += 1;
       const response = await this.transport(url, { ...init, signal: controller.signal });
       trace?.accepted(response);
       const text = await readResponseText(
@@ -1434,9 +1449,7 @@ export class SparkRayClient {
     } catch (error) {
       if (trace && inFlight) trace.unknown = true;
       if (signal?.aborted) {
-        throw signal.reason instanceof Error
-          ? signal.reason
-          : new SparkRayTransportError("operation canceled");
+        throw abortError(signal);
       }
       if (controller.signal.reason instanceof SparkRayTimeoutError) throw controller.signal.reason;
       if (error instanceof SparkRayTransportError) throw error;
