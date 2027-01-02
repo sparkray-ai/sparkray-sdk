@@ -8,7 +8,11 @@ import {
   SparkRayWebhookVerificationError,
   verifyWebhook,
   verifyWebhookRequest,
+  WEBHOOK_BILLING_EVENTS,
   WEBHOOK_EVENTS,
+  type AnyWebhookEvent,
+  type WebhookBudgetThresholdEvent,
+  type WebhookEvent,
   type WebhookTaskEvent,
 } from "../src/index.js";
 import * as webhooksEntry from "../src/webhooks/index.js";
@@ -157,6 +161,60 @@ void test("accepts the test event and task.failed, and refuses unknown events", 
   const garbage = "not json";
   rejectsWith("invalid_json", () => verifyWebhook({ rawBody: garbage, secret, timestamp, signature: sign(garbage), now }));
   assert.deepEqual([...WEBHOOK_EVENTS], ["task.succeeded", "task.failed", "webhook.test"]);
+});
+
+void test("accepts both billing notices with their amounts, and still refuses other events", () => {
+  const low = JSON.stringify({
+    event: "billing.low_balance",
+    balanceUsd: "1.250000000",
+    thresholdUsd: "5.000000000",
+    id: "nt_low",
+    createdAt: "2026-09-01T00:00:00Z",
+  });
+  const options = (rawBody: string) => ({ rawBody, secret, timestamp, signature: sign(rawBody), now });
+  const balance = verifyWebhook<AnyWebhookEvent>(options(low));
+  assert.ok(balance.event.event === "billing.low_balance");
+  assert.equal(balance.event.balanceUsd, "1.250000000");
+  assert.equal(balance.event.thresholdUsd, "5.000000000");
+  assert.equal(balance.taskId, undefined);
+
+  const cap = JSON.stringify({
+    event: "budget.threshold",
+    workspaceId: "ws_1",
+    apiKeyId: "key_1",
+    period: "monthly",
+    periodStart: "2026-09",
+    threshold: 80,
+    level: "warning",
+    spentUsd: "8.000000000",
+    capUsd: "10.000000000",
+    id: "nt_cap",
+    createdAt: "2026-09-01T00:00:00Z",
+  });
+  const budget = verifyWebhookRequest<WebhookBudgetThresholdEvent>({
+    headers: { "x-sparkray-timestamp": timestamp, "x-sparkray-signature": sign(cap), "x-sparkray-delivery": "dlv_4" },
+    rawBody: cap,
+    secret,
+    now,
+  });
+  assert.equal(budget.event.level, "warning");
+  assert.equal(budget.event.threshold, 80);
+  assert.equal(budget.deliveryId, "dlv_4");
+  assert.deepEqual([...WEBHOOK_BILLING_EVENTS], ["billing.low_balance", "budget.threshold"]);
+
+  for (const body of [
+    JSON.stringify({ event: "billing.low_balance", balanceUsd: "1" }),
+    JSON.stringify({ event: "billing.refund", id: "nt_1" }),
+  ]) {
+    rejectsWith("invalid_payload", () => verifyWebhook(options(body)));
+  }
+});
+
+void test("code written for task and test events compiles unchanged", () => {
+  const { event } = verifyWebhook({ rawBody: succeeded, secret, timestamp, signature: sign(succeeded), now });
+  const received: WebhookEvent = event;
+  const state: string = received.event === "webhook.test" ? "test" : received.state;
+  assert.equal(state, "succeeded");
 });
 
 void test("refuses an empty secret and an oversized body before doing any work", () => {

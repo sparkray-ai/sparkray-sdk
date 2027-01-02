@@ -16,6 +16,8 @@ const server = createServer(async (req, res) => {
     if (deliveryId && seen.has(deliveryId)) return; // a redelivery
     if (deliveryId) seen.add(deliveryId);
     if (event.event === "webhook.test") console.log("test event received");
+    else if (event.event === "billing.low_balance") console.log(`balance is ${event.balanceUsd} USD`);
+    else if (event.event === "budget.threshold") console.log(`${event.threshold}% of a ${event.period} cap is used`);
     else console.log(`${event.event} ${event.taskId} ${event.state}`); // then re-read GET /v1/tasks/{id}
   } catch (error) {
     if (res.headersSent) throw error;

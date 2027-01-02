@@ -12,6 +12,10 @@ export { SparkRayWebhookVerificationError, type WebhookVerificationReason };
 export const WEBHOOK_EVENTS = ["task.succeeded", "task.failed", "webhook.test"] as const;
 export type WebhookEventName = (typeof WEBHOOK_EVENTS)[number];
 
+/** Account notices. Only a registered endpoint that subscribed to them receives these. */
+export const WEBHOOK_BILLING_EVENTS = ["billing.low_balance", "budget.threshold"] as const;
+export type WebhookBillingEventName = (typeof WEBHOOK_BILLING_EVENTS)[number];
+
 /** Header names, lower-cased as Node.js presents them. */
 export const WEBHOOK_HEADERS = {
   event: "x-sparkray-event",
@@ -52,6 +56,46 @@ export interface WebhookTestEvent {
 
 export type WebhookEvent = WebhookTaskEvent | WebhookTestEvent;
 
+/** The available balance fell below the account's alert threshold. Amounts are decimal USD. */
+export interface WebhookLowBalanceEvent {
+  event: "billing.low_balance";
+  /** The notice's ID. */
+  id: string;
+  createdAt: string;
+  /** The available balance when the notice was raised. */
+  balanceUsd: string;
+  thresholdUsd: string;
+}
+
+/** A workspace or API key reached 80% or 100% of its daily or monthly spend cap. */
+export interface WebhookBudgetThresholdEvent {
+  event: "budget.threshold";
+  /** The notice's ID. */
+  id: string;
+  createdAt: string;
+  workspaceId?: string | undefined;
+  /** Set when the cap belongs to one API key; absent for a workspace cap. */
+  apiKeyId?: string | undefined;
+  period: "daily" | "monthly";
+  /** The UTC period the cap covers: `YYYY-MM-DD` for a day, `YYYY-MM` for a month. */
+  periodStart: string;
+  /** Percent of the cap: 80 or 100. */
+  threshold: number;
+  /** `warning` at 80%, `reached` at 100%. */
+  level: "warning" | "reached";
+  spentUsd: string;
+  capUsd: string;
+}
+
+export type WebhookBillingEvent = WebhookLowBalanceEvent | WebhookBudgetThresholdEvent;
+
+/**
+ * Everything the verifier can return. Name it for an endpoint that subscribes to the billing
+ * events: `verifyWebhook<AnyWebhookEvent>(...)`. {@link WebhookEvent} stays the default so code
+ * that handles only task and test events keeps compiling.
+ */
+export type AnyWebhookEvent = WebhookEvent | WebhookBillingEvent;
+
 export interface VerifyWebhookOptions {
   /** The request body exactly as received, before any JSON parsing. */
   rawBody: string | Uint8Array;
@@ -75,7 +119,7 @@ export interface VerifyWebhookOptions {
   maxBodyBytes?: number | undefined;
 }
 
-export interface VerifiedWebhook<T extends WebhookEvent = WebhookEvent> {
+export interface VerifiedWebhook<T extends AnyWebhookEvent = WebhookEvent> {
   event: T;
   /** Delivery ID; dedupe on it. */
   deliveryId: string | undefined;
@@ -119,10 +163,13 @@ function signaturesIn(header: string | null | undefined): Buffer[] {
   return found;
 }
 
-function isWebhookEvent(value: unknown): value is WebhookEvent {
+function isWebhookEvent(value: unknown): value is AnyWebhookEvent {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   if (record.event === "webhook.test") return true;
+  if (record.event === "billing.low_balance" || record.event === "budget.threshold") {
+    return typeof record.id === "string" && record.id !== "";
+  }
   return (
     (record.event === "task.succeeded" || record.event === "task.failed") &&
     typeof record.taskId === "string" &&
@@ -140,9 +187,10 @@ function isWebhookEvent(value: unknown): value is WebhookEvent {
  * 3. The body must be a known event.
  *
  * Throws {@link SparkRayWebhookVerificationError} with a `reason` otherwise. Answer 2xx quickly,
- * dedupe on `deliveryId`, and re-read the task for the authoritative record.
+ * dedupe on `deliveryId`, and re-read the task for the authoritative record. An endpoint that
+ * subscribes to the billing events should call `verifyWebhook<AnyWebhookEvent>(...)`.
  */
-export function verifyWebhook<T extends WebhookEvent = WebhookEvent>(
+export function verifyWebhook<T extends AnyWebhookEvent = WebhookEvent>(
   options: VerifyWebhookOptions,
 ): VerifiedWebhook<T> {
   const bytes = rawBytes(options.rawBody);
@@ -204,7 +252,7 @@ export function verifyWebhook<T extends WebhookEvent = WebhookEvent>(
     event: payload as T,
     deliveryId,
     timestamp,
-    taskId: payload.event === "webhook.test" ? undefined : payload.taskId,
+    taskId: payload.event === "task.succeeded" || payload.event === "task.failed" ? payload.taskId : undefined,
   };
 }
 
@@ -227,7 +275,7 @@ export interface VerifyWebhookRequestOptions
 }
 
 /** {@link verifyWebhook}, reading the `X-SparkRay-*` headers for you. */
-export function verifyWebhookRequest<T extends WebhookEvent = WebhookEvent>(
+export function verifyWebhookRequest<T extends AnyWebhookEvent = WebhookEvent>(
   options: VerifyWebhookRequestOptions,
 ): VerifiedWebhook<T> {
   const { headers, ...rest } = options;

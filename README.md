@@ -209,12 +209,17 @@ body before parsing it:
     if (deliveryId && seen.has(deliveryId)) return; // a redelivery
     if (deliveryId) seen.add(deliveryId);
     if (event.event === "webhook.test") console.log("test event received");
+    else if (event.event === "billing.low_balance") console.log(`balance is ${event.balanceUsd} USD`);
+    else if (event.event === "budget.threshold") console.log(`${event.threshold}% of a ${event.period} cap is used`);
     else console.log(`${event.event} ${event.taskId} ${event.state}`); // then re-read GET /v1/tasks/{id}
 ```
 
 - The signature is `X-SparkRay-Signature: v1=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. During a
   secret rotation `X-SparkRay-Previous-Signature` is also sent; either may match. You can pass several
   secrets as an array.
+- An endpoint can also subscribe to `billing.low_balance` and `budget.threshold`. In TypeScript, call
+  `verifyWebhookRequest<AnyWebhookEvent>(...)` to get their types. Without it the result is typed as a
+  task or test event, as before. Any other event is rejected.
 - Timestamps more than 300 seconds away are rejected (`toleranceSeconds` to change it).
 - Answer 2xx quickly, dedupe on the delivery ID, and treat the webhook as a hint: re-read
   `client.getTask(taskId)` for the authoritative record. A redelivery never re-runs or re-bills a task.
