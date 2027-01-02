@@ -9,7 +9,8 @@
   failed task, an error from your callback). A failed `createTask()` or `retryTask()` carries the key
   it sent, including a generated one, and `outcomeUnknown`: `true` when this call may have made the
   task, `false` when it did not. Earlier calls with the same key are not covered.
-- A failed `enhancePrompt()` carries the same two fields, and its message says how the key behaves.
+- A failed `enhancePrompt()` carries the same two fields, and its message says how the key behaves. A
+  409 counts as unknown, because the first rewrite may still be running.
 - `verifyWebhook()` and `verifyWebhookRequest()` accept `billing.low_balance` and `budget.threshold`,
   with the types `WebhookLowBalanceEvent`, `WebhookBudgetThresholdEvent`, `WebhookBillingEvent` and
   `AnyWebhookEvent`, and `WEBHOOK_BILLING_EVENTS`. Other unknown events are still rejected.
@@ -28,6 +29,8 @@
 - Aborting with a value that is not an `Error` always throws a `SparkRayTransportError` with that value
   as its `cause`. Before, some calls threw the bare value, which could not carry a task ID. The same goes
   for a `runBatch()` callback that throws such a value.
+- `enhancePrompt()` waits up to 50 seconds by default instead of 30, the longest the server can take.
+  `timeoutMs` on the client still overrides it.
 - The default TypeScript type of a verified webhook is still a task or test event, so existing handlers
   compile unchanged. Pass `AnyWebhookEvent` as the type argument if your endpoint subscribes to the
   billing events.

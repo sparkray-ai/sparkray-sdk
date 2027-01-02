@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 
 import {
   SparkRayApiError,
@@ -382,9 +382,9 @@ void test("a failed enhancePrompt() keeps its key and says what sending it again
     [
       "the key has no finished rewrite",
       job(409, 40900, "request does not match the saved operation", "CONFLICT"),
-      false,
-      /generated-key is still running, or it failed without a charge/,
-      undefined,
+      true,
+      /operation\. A rewrite with idempotency key generated-key is still running, or it failed without a charge\. If it failed, use a new key to try again\.$/,
+      /may already/,
     ],
     ["low balance", job(402, 40201, "insufficient balance to enhance prompt"), false, /enhance prompt$/, undefined],
   ];
@@ -408,4 +408,26 @@ void test("a failed enhancePrompt() keeps its key and says what sending it again
   assert.equal(canceled.name, "AbortError");
   assert.equal(canceled.idempotencyKey, "generated-key");
   assert.equal(canceled.outcomeUnknown, true);
+});
+
+void test("a rewrite gets 50 seconds by default; a caller's timeout and other requests are unaffected", async () => {
+  const waits = async (timeoutMs: number | undefined, call: (client: SparkRayClient) => Promise<unknown>) => {
+    const { client } = api({ create: [hang] }, timeoutMs === undefined ? {} : { timeoutMs });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const pending = thrownBy(() => call(client));
+      await new Promise((resolve) => setImmediate(resolve));
+      mock.timers.runAll();
+      const error = await pending;
+      assert.ok(error instanceof SparkRayTimeoutError);
+      assert.equal(error.outcomeUnknown, true);
+      return error.timeoutMs;
+    } finally {
+      mock.timers.reset();
+    }
+  };
+  const rewrite = (client: SparkRayClient) => client.enhancePrompt({ prompt: "sun" });
+  assert.equal(await waits(undefined, rewrite), 50_000);
+  assert.equal(await waits(45_000, rewrite), 45_000);
+  assert.equal(await waits(undefined, (client) => client.createTask(payload)), 30_000);
 });

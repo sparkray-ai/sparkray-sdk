@@ -131,15 +131,17 @@ export function rewriteFailed(error: unknown, trace: SubmissionTrace, signal: Ab
   if (trace.attempts === 0 || !(error instanceof Error)) return error;
   const { idempotencyKey } = trace;
   const reason = error instanceof SparkRayApiError ? error.reason : undefined;
+  // The first request with this key may still be running, and is charged if it finishes.
+  const taken = error instanceof SparkRayConflictError;
   // These two are 503s, but they say for certain that nothing was charged.
-  const unknown = trace.unknown && reason !== "ENHANCEMENT_FAILED" && reason !== "ENHANCEMENT_UNAVAILABLE";
+  const unknown = taken || (trace.unknown && reason !== "ENHANCEMENT_FAILED" && reason !== "ENHANCEMENT_UNAVAILABLE");
   let note = "";
-  if (unknown) {
+  if (taken) {
+    note = `A rewrite with idempotency key ${idempotencyKey} is still running, or it failed without a charge. If it failed, use a new key to try again.`;
+  } else if (unknown) {
     note = `The rewrite may already be done and charged. Send the same request again with idempotency key ${idempotencyKey}: a finished rewrite is returned without a second charge, and a 409 means it is still running or it failed without a charge.`;
   } else if (reason === "ENHANCEMENT_FAILED" || reason === "CONTENT_REJECTED") {
     note = "Use a new idempotency key to try again.";
-  } else if (error instanceof SparkRayConflictError) {
-    note = `A rewrite with idempotency key ${idempotencyKey} is still running, or it failed without a charge. If it failed, use a new key to try again.`;
   }
   return withDetails(error, { idempotencyKey, outcomeUnknown: unknown }, note, signal);
 }

@@ -48,7 +48,8 @@ export class SparkRayError extends Error {
   /**
    * Set when a create or a paid rewrite failed. `true`: this call may have made and paid for it, so
    * send the same request again unchanged with `idempotencyKey`. `false`: this call made nothing. It
-   * does not cover earlier calls with the same key: if one of those was `true`, it still is.
+   * does not cover earlier calls with the same key: if one of those was `true`, it still is. A 409
+   * from `enhancePrompt()` is `true`, because the rewrite that holds the key may still be running.
    */
   declare readonly outcomeUnknown?: boolean | undefined;
   /** Set on the error `runBatch` throws: every row, in input order. Not enumerable. */

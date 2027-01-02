@@ -212,7 +212,9 @@ An abort is still an `AbortError`. It arrives as a copy that carries the task, w
 
 `enhancePrompt()` also sets `idempotencyKey` and `outcomeUnknown`. Sending the same request again with
 that key returns a finished rewrite without a second charge. A 409 means the first one is still running
-or failed without a charge; after a failure, use a new key.
+or failed without a charge, so `outcomeUnknown` stays `true`; after a failure, use a new key. A rewrite
+can take longer than other requests, so its default timeout is 50 seconds instead of 30. Your own
+`timeoutMs` applies to both.
 
 Automatic retries (default 2, exponential backoff with jitter from 0.5 s up to 8 s, `Retry-After`
 honored up to 60 s):

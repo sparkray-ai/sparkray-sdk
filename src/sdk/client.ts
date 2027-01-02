@@ -89,6 +89,8 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
  * connection halfway reads like a network fault when the client did the cutting.
  */
 export const DEFAULT_UPLOAD_TIMEOUT_MS = 10 * 60_000;
+/** A prompt rewrite tries up to four models for 10 seconds each, then has 10 seconds to settle. */
+const ENHANCE_TIMEOUT_MS = 50_000;
 /** A task's `deadlineAt` is `createdAt` + 20 minutes; waits default to that plus this grace. */
 export const DEFAULT_WAIT_GRACE_MS = 60_000;
 /** Used for the wait until a task record (and its `deadlineAt`) has been read. */
@@ -394,6 +396,7 @@ export class SparkRayClient {
   private readonly origin: string;
   private readonly serviceOrigin: string;
   private readonly timeoutMs: number;
+  private readonly enhanceTimeoutMs: number;
   private readonly uploadTimeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
@@ -427,6 +430,7 @@ export class SparkRayClient {
       "serviceBaseUrl",
     );
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.enhanceTimeoutMs = options.timeoutMs ?? ENHANCE_TIMEOUT_MS;
     this.uploadTimeoutMs = options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
@@ -511,7 +515,8 @@ export class SparkRayClient {
   /**
    * Paid rewrite, never retried automatically. A failure carries the `idempotencyKey` it was sent
    * with, including a generated one, and `outcomeUnknown`. Reuse the key only for the same request:
-   * it returns the finished rewrite without charging again, and a 409 if the first one failed.
+   * it returns the finished rewrite without charging again, and a 409 while the first one runs or
+   * after it failed. Waits up to 50 seconds unless the client has its own `timeoutMs`.
    */
   async enhancePrompt(input: EnhancePromptInput, options: BillableRequestOptions = {}): Promise<EnhancedPrompt> {
     const { taskType, ...body } = input;
@@ -523,6 +528,7 @@ export class SparkRayClient {
         surface: "job", capability: "run_models", signal: options.signal,
         headers: { "Idempotency-Key": idempotencyKey },
         body: { ...body, task: taskType },
+        timeoutMs: this.enhanceTimeoutMs,
         trace,
       });
     } catch (error) {
